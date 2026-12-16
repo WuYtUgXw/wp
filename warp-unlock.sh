@@ -8,16 +8,19 @@
 #   3. 内置流媒体与 AI 解锁检测 (ChatGPT / Claude / Gemini / Netflix / Disney+)
 #   4. 自动生成 xboard-node (Xray / Sing-box 双内核) 分流配置片段
 #   5. systemd 开机自启、状态监控、日志查看、更换账号/IP、完整卸载
+#   6. 定时自动巡检 + 掉解锁自动轮换 Endpoint / 重新注册换 IP (systemd timer)
+#   7. AI 异地分流端 & 接收端（独立加密隧道 + IP 白名单 + 双通道 xboard-node 分流）
 # ==============================================================================
 
 set -uo pipefail
 
 # -------------------------- 常量与路径定义 ------------------------------------
-readonly SCRIPT_VERSION="1.0.0"
+readonly SCRIPT_VERSION="2.0.0"
 readonly WORK_DIR="/etc/warp-unlock"
 readonly SETTINGS_FILE="${WORK_DIR}/settings.env"
 readonly WGCF_BIN="/usr/local/bin/wgcf"
 readonly WIREPROXY_BIN="/usr/local/bin/wireproxy"
+readonly SINGBOX_BIN="/usr/local/bin/warp-sing-box"
 readonly SELF_BIN="/usr/local/bin/warp-unlock"
 readonly WGCF_ACCOUNT="${WORK_DIR}/wgcf-account.toml"
 readonly WGCF_PROFILE="${WORK_DIR}/wgcf-profile.conf"
@@ -28,10 +31,44 @@ readonly WG_IFACE="warp"
 readonly WG_CONF="/etc/wireguard/${WG_IFACE}.conf"
 readonly WG_SERVICE="wg-quick@${WG_IFACE}"
 readonly XBOARD_EXPORT_DIR="${WORK_DIR}/xboard-node"
+readonly WATCHDOG_SERVICE="warp-unlock-watchdog"
+readonly WATCHDOG_UNIT="/etc/systemd/system/${WATCHDOG_SERVICE}.service"
+readonly WATCHDOG_TIMER_UNIT="/etc/systemd/system/${WATCHDOG_SERVICE}.timer"
+readonly WATCHDOG_LOG="/var/log/warp-unlock-watchdog.log"
+readonly WATCHDOG_LOCK="/run/warp-unlock-watchdog.lock"
+
+# AI 异地分流端 & 接收端相关路径
+readonly AI_FWD_SERVICE="warp-ai-forwarder"
+readonly AI_FWD_UNIT="/etc/systemd/system/${AI_FWD_SERVICE}.service"
+readonly AI_FWD_CONF="${WORK_DIR}/ai-forwarder.json"
+readonly AI_FWD_PEERS="${WORK_DIR}/ai-forwarder-peers.txt"
+
+readonly AI_RECV_SERVICE="warp-ai-receiver"
+readonly AI_RECV_UNIT="/etc/systemd/system/${AI_RECV_SERVICE}.service"
+readonly AI_RECV_CONF="${WORK_DIR}/ai-receiver.json"
+readonly AI_RECV_ALLOWLIST="${WORK_DIR}/ai-receiver-allowlist.txt"
+readonly AI_RECV_FW_CHAIN="WARP_AI_ALLOW"
+readonly AI_RECV_FW_CHAIN6="WARP_AI_ALLOW6"
+
+# Cloudflare WARP 官方 Anycast Endpoint 轮换池
+readonly -a WARP_ENDPOINTS_V4=(
+    "162.159.192.1:2408"
+    "162.159.193.1:2408"
+    "162.159.195.1:2408"
+    "162.159.192.2:2408"
+    "162.159.193.2:2408"
+    "162.159.195.2:2408"
+)
+readonly -a WARP_ENDPOINTS_V6=(
+    "[2606:4700:d0::a29f:c001]:2408"
+    "[2606:4700:d0::a29f:c101]:2408"
+    "[2606:4700:d0::a29f:c301]:2408"
+)
 
 # Fallback 版本（防止 GitHub API 限流时无法获取 latest）
 readonly WGCF_FALLBACK_VER="2.2.25"
 readonly WIREPROXY_FALLBACK_VER="1.0.9"
+readonly SINGBOX_FALLBACK_VER="1.11.4"
 
 # 颜色定义
 readonly RED='\033[0;31m'
@@ -46,6 +83,23 @@ readonly NC='\033[0m'
 SOCKS_PORT="40000"
 WG_MODE=""
 WARP_ENDPOINT=""
+HAS_WARP_PLUS="false"
+WATCHDOG_INTERVAL="30m"
+WATCHDOG_TARGETS="chatgpt,netflix_orig"
+WATCHDOG_MAX_RETRIES="5"
+WATCHDOG_COOLDOWN="8"
+ENDPOINT_INDEX="0"
+
+# AI 异地分流端默认配置
+AI_FWD_PORT="40001"
+AI_FWD_MODE="active"
+AI_FWD_ACTIVE=""
+
+# AI 异地接收端默认配置
+AI_RECV_PORT="41000"
+AI_RECV_PASS=""
+AI_RECV_EGRESS="direct"
+AI_RECV_FW_ENABLED="true"
 
 # -------------------------- 基础日志与工具函数 --------------------------------
 log_info()  { echo -e "${CYAN}[INFO]${NC} $*"; }
@@ -106,6 +160,19 @@ save_settings() {
 SOCKS_PORT="${SOCKS_PORT}"
 WG_MODE="${WG_MODE}"
 WARP_ENDPOINT="${WARP_ENDPOINT}"
+HAS_WARP_PLUS="${HAS_WARP_PLUS}"
+WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL}"
+WATCHDOG_TARGETS="${WATCHDOG_TARGETS}"
+WATCHDOG_MAX_RETRIES="${WATCHDOG_MAX_RETRIES}"
+WATCHDOG_COOLDOWN="${WATCHDOG_COOLDOWN}"
+ENDPOINT_INDEX="${ENDPOINT_INDEX}"
+AI_FWD_PORT="${AI_FWD_PORT}"
+AI_FWD_MODE="${AI_FWD_MODE}"
+AI_FWD_ACTIVE="${AI_FWD_ACTIVE}"
+AI_RECV_PORT="${AI_RECV_PORT}"
+AI_RECV_PASS="${AI_RECV_PASS}"
+AI_RECV_EGRESS="${AI_RECV_EGRESS}"
+AI_RECV_FW_ENABLED="${AI_RECV_FW_ENABLED}"
 EOF
     chmod 600 "${SETTINGS_FILE}"
 }
@@ -264,8 +331,10 @@ extract_wgcf_fields() {
 
 # -------------------------- 模式 1: WireProxy Socks5 --------------------------
 build_wireproxy_config() {
+    local endpoint_override="${1:-}"
     extract_wgcf_fields || return 1
     detect_host_network
+    [[ -n "${endpoint_override}" ]] && WARP_ENDPOINT="${endpoint_override}"
 
     local addr_line="${WG_ADDR_V4}"
     [[ -n "${WG_ADDR_V6}" ]] && addr_line="${WG_ADDR_V4}, ${WG_ADDR_V6}"
@@ -389,8 +458,10 @@ check_wireguard_kernel() {
 
 build_wireguard_nic_config() {
     local mode="$1"
+    local endpoint_override="${2:-}"
     extract_wgcf_fields || return 1
     detect_host_network
+    [[ -n "${endpoint_override}" ]] && WARP_ENDPOINT="${endpoint_override}"
 
     mkdir -p /etc/wireguard
     local allowed_ips=""
@@ -643,40 +714,292 @@ EOF
   }
 }
 EOF
+
+    # 6. 双通道分离 [Sing-box]: 流媒体走本地 WARP + AI 走异地接收端
+    cat > "${XBOARD_EXPORT_DIR}/dual-singbox-custom-outbounds.json" <<EOF
+[
+  {
+    "type": "socks",
+    "tag": "warp-socks5",
+    "server": "127.0.0.1",
+    "server_port": ${SOCKS_PORT},
+    "version": "5"
+  },
+  {
+    "type": "socks",
+    "tag": "ai-remote",
+    "server": "127.0.0.1",
+    "server_port": ${AI_FWD_PORT},
+    "version": "5"
+  }
+]
+EOF
+
+    cat > "${XBOARD_EXPORT_DIR}/dual-singbox-custom-routes.json" <<'EOF'
+[
+  {
+    "domain_suffix": [
+      "openai.com",
+      "chatgpt.com",
+      "oaistatic.com",
+      "oaiusercontent.com",
+      "sora.com",
+      "anthropic.com",
+      "claude.ai",
+      "claude.com",
+      "gemini.google.com",
+      "bard.google.com",
+      "generativelanguage.googleapis.com",
+      "aistudio.google.com",
+      "ai.google.dev",
+      "notebooklm.google.com",
+      "makersuite.google.com",
+      "proactivebackend-pa.googleapis.com",
+      "perplexity.ai",
+      "grok.com",
+      "x.ai",
+      "copilot.microsoft.com",
+      "sydney.bing.com"
+    ],
+    "outbound": "ai-remote"
+  },
+  {
+    "domain_suffix": [
+      "netflix.com",
+      "netflix.net",
+      "nflxvideo.net",
+      "nflximg.net",
+      "nflxso.net",
+      "nflxext.com",
+      "disneyplus.com",
+      "disney-plus.net",
+      "bamgrid.com",
+      "dssott.com",
+      "hulu.com",
+      "max.com",
+      "hbomax.com",
+      "primevideo.com",
+      "tiktok.com",
+      "tiktokv.com",
+      "tiktokcdn.com"
+    ],
+    "outbound": "warp-socks5"
+  }
+]
+EOF
+
+    # 7. 双通道分离 [Xray-core]: 流媒体走本地 WARP + AI 走异地接收端
+    cat > "${XBOARD_EXPORT_DIR}/dual-xray-custom-outbounds.json" <<EOF
+[
+  {
+    "tag": "warp-socks5",
+    "protocol": "socks",
+    "settings": {
+      "servers": [
+        {
+          "address": "127.0.0.1",
+          "port": ${SOCKS_PORT}
+        }
+      ]
+    }
+  },
+  {
+    "tag": "ai-remote",
+    "protocol": "socks",
+    "settings": {
+      "servers": [
+        {
+          "address": "127.0.0.1",
+          "port": ${AI_FWD_PORT}
+        }
+      ]
+    }
+  }
+]
+EOF
+
+    cat > "${XBOARD_EXPORT_DIR}/dual-xray-custom-routes.json" <<'EOF'
+[
+  {
+    "type": "field",
+    "outboundTag": "ai-remote",
+    "domain": [
+      "domain:openai.com",
+      "domain:chatgpt.com",
+      "domain:oaistatic.com",
+      "domain:oaiusercontent.com",
+      "domain:sora.com",
+      "domain:anthropic.com",
+      "domain:claude.ai",
+      "domain:claude.com",
+      "domain:gemini.google.com",
+      "domain:bard.google.com",
+      "domain:generativelanguage.googleapis.com",
+      "domain:aistudio.google.com",
+      "domain:ai.google.dev",
+      "domain:notebooklm.google.com",
+      "domain:makersuite.google.com",
+      "domain:proactivebackend-pa.googleapis.com",
+      "domain:perplexity.ai",
+      "domain:grok.com",
+      "domain:x.ai",
+      "domain:copilot.microsoft.com",
+      "domain:sydney.bing.com"
+    ]
+  },
+  {
+    "type": "field",
+    "outboundTag": "warp-socks5",
+    "domain": [
+      "domain:netflix.com",
+      "domain:netflix.net",
+      "domain:nflxvideo.net",
+      "domain:nflximg.net",
+      "domain:nflxso.net",
+      "domain:nflxext.com",
+      "domain:disneyplus.com",
+      "domain:disney-plus.net",
+      "domain:bamgrid.com",
+      "domain:dssott.com",
+      "domain:hulu.com",
+      "domain:max.com",
+      "domain:hbomax.com",
+      "domain:primevideo.com",
+      "domain:tiktok.com",
+      "domain:tiktokv.com",
+      "domain:tiktokcdn.com"
+    ]
+  }
+]
+EOF
+
+    # 8. 双通道分离 [xboard-node 后端本地 config.yml YAML 片段]
+    cat > "${XBOARD_EXPORT_DIR}/dual-xboard-config-snippet.yml" <<EOF
+# 将以下片段合并到 xboard-node 后端本地 config.yml 的 kernel_config 下
+# 说明:
+#   - warp-socks5 (127.0.0.1:${SOCKS_PORT}) : 本机 WARP 出口，负责本地流媒体解锁
+#   - ai-remote   (127.0.0.1:${AI_FWD_PORT}) : AI 异地分流端出口，负责 AI 异地解锁 (JP/SG/US)
+kernel_config:
+  custom_outbounds:
+    - tag: "warp-socks5"
+      protocol: "socks5"
+      settings:
+        servers:
+          - address: "127.0.0.1"
+            port: ${SOCKS_PORT}
+    - tag: "ai-remote"
+      protocol: "socks5"
+      settings:
+        servers:
+          - address: "127.0.0.1"
+            port: ${AI_FWD_PORT}
+  custom_routes:
+    rules:
+      - type: "field"
+        outboundTag: "ai-remote"
+        domain:
+          - "domain:openai.com"
+          - "domain:chatgpt.com"
+          - "domain:oaistatic.com"
+          - "domain:oaiusercontent.com"
+          - "domain:sora.com"
+          - "domain:anthropic.com"
+          - "domain:claude.ai"
+          - "domain:claude.com"
+          - "domain:gemini.google.com"
+          - "domain:bard.google.com"
+          - "domain:generativelanguage.googleapis.com"
+          - "domain:aistudio.google.com"
+          - "domain:ai.google.dev"
+          - "domain:notebooklm.google.com"
+          - "domain:makersuite.google.com"
+          - "domain:perplexity.ai"
+          - "domain:grok.com"
+          - "domain:x.ai"
+          - "domain:copilot.microsoft.com"
+          - "domain:sydney.bing.com"
+      - type: "field"
+        outboundTag: "warp-socks5"
+        domain:
+          - "domain:netflix.com"
+          - "domain:netflix.net"
+          - "domain:nflxvideo.net"
+          - "domain:nflximg.net"
+          - "domain:nflxso.net"
+          - "domain:nflxext.com"
+          - "domain:disneyplus.com"
+          - "domain:disney-plus.net"
+          - "domain:bamgrid.com"
+          - "domain:dssott.com"
+          - "domain:hulu.com"
+          - "domain:max.com"
+          - "domain:hbomax.com"
+          - "domain:primevideo.com"
+          - "domain:tiktok.com"
+          - "domain:tiktokv.com"
+          - "domain:tiktokcdn.com"
+EOF
 }
 
 show_xboard_config_menu() {
     generate_xboard_configs
     echo ""
-    echo -e "${BOLD}=== xboard-node 流媒体 & AI 分流配置 ===${NC}"
-    echo -e "当前 WARP Socks5 地址: ${GREEN}127.0.0.1:${SOCKS_PORT}${NC}"
-    echo -e "配置文件已全部保存到: ${CYAN}${XBOARD_EXPORT_DIR}${NC}"
+    echo -e "${BOLD}=== xboard-node 分流配置导出 ===${NC}"
+    echo -e "  本地 WARP 流媒体口 : ${GREEN}127.0.0.1:${SOCKS_PORT}${NC} (tag: warp-socks5)"
+    echo -e "  异地 AI 分流本地口 : ${GREEN}127.0.0.1:${AI_FWD_PORT}${NC} (tag: ai-remote)"
+    echo -e "  所有导出文件目录   : ${CYAN}${XBOARD_EXPORT_DIR}${NC}"
     echo ""
-    echo "请选择你 xboard-node 使用的内核类型："
-    echo "  1) Sing-box 内核（xboard-node 默认推荐）"
-    echo "  2) Xray-core 内核"
-    echo "  3) WireGuard 仅 IPv6 网卡模式出站参考"
+    echo -e "${BOLD}【推荐：双通道分离（流媒体留本地 WARP + AI 走异地接收端）】${NC}"
+    echo "  1) 双通道 - Sing-box 内核 JSON（面板自定义出站 + 自定义路由）"
+    echo "  2) 双通道 - Xray-core 内核 JSON（面板自定义出站 + 自定义路由）"
+    echo "  3) 双通道 - xboard-node 后端本地 config.yml YAML 片段"
+    echo ""
+    echo -e "${BOLD}【单通道（流媒体与 AI 同走本机 WARP，适合 JP/SG/US 节点）】${NC}"
+    echo "  4) 单通道 - Sing-box 内核 JSON"
+    echo "  5) 单通道 - Xray-core 内核 JSON"
+    echo "  6) WireGuard 仅 IPv6 网卡模式出站参考"
     echo "  0) 返回"
-    read -rp "请选择 [0-3]: " k_choice
+    read -rp "请选择 [0-6]: " k_choice
 
     case "${k_choice}" in
         1)
             echo ""
-            echo -e "${YELLOW}--- [Sing-box] Custom Outbounds（复制到 Xboard 面板自定义出站）---${NC}"
-            cat "${XBOARD_EXPORT_DIR}/singbox-custom-outbounds.json"
+            echo -e "${YELLOW}--- [双通道 Sing-box] Custom Outbounds ---${NC}"
+            cat "${XBOARD_EXPORT_DIR}/dual-singbox-custom-outbounds.json"
             echo ""
-            echo -e "${YELLOW}--- [Sing-box] Custom Routes（复制到 Xboard 面板自定义路由）---${NC}"
-            cat "${XBOARD_EXPORT_DIR}/singbox-custom-routes.json"
+            echo -e "${YELLOW}--- [双通道 Sing-box] Custom Routes ---${NC}"
+            cat "${XBOARD_EXPORT_DIR}/dual-singbox-custom-routes.json"
             ;;
         2)
             echo ""
-            echo -e "${YELLOW}--- [Xray] Custom Outbounds（复制到 Xboard 面板自定义出站）---${NC}"
-            cat "${XBOARD_EXPORT_DIR}/xray-custom-outbounds.json"
+            echo -e "${YELLOW}--- [双通道 Xray] Custom Outbounds ---${NC}"
+            cat "${XBOARD_EXPORT_DIR}/dual-xray-custom-outbounds.json"
             echo ""
-            echo -e "${YELLOW}--- [Xray] Custom Routes（复制到 Xboard 面板自定义路由）---${NC}"
-            cat "${XBOARD_EXPORT_DIR}/xray-custom-routes.json"
+            echo -e "${YELLOW}--- [双通道 Xray] Custom Routes ---${NC}"
+            cat "${XBOARD_EXPORT_DIR}/dual-xray-custom-routes.json"
             ;;
         3)
+            echo ""
+            echo -e "${YELLOW}--- [双通道] xboard-node 后端 config.yml 片段 ---${NC}"
+            cat "${XBOARD_EXPORT_DIR}/dual-xboard-config-snippet.yml"
+            ;;
+        4)
+            echo ""
+            echo -e "${YELLOW}--- [单通道 Sing-box] Custom Outbounds ---${NC}"
+            cat "${XBOARD_EXPORT_DIR}/singbox-custom-outbounds.json"
+            echo ""
+            echo -e "${YELLOW}--- [单通道 Sing-box] Custom Routes ---${NC}"
+            cat "${XBOARD_EXPORT_DIR}/singbox-custom-routes.json"
+            ;;
+        5)
+            echo ""
+            echo -e "${YELLOW}--- [单通道 Xray] Custom Outbounds ---${NC}"
+            cat "${XBOARD_EXPORT_DIR}/xray-custom-outbounds.json"
+            echo ""
+            echo -e "${YELLOW}--- [单通道 Xray] Custom Routes ---${NC}"
+            cat "${XBOARD_EXPORT_DIR}/xray-custom-routes.json"
+            ;;
+        6)
             echo ""
             echo -e "${YELLOW}--- WireGuard 仅 IPv6 网卡模式出站参考（路由 outbound 改为 warp-ipv6）---${NC}"
             cat "${XBOARD_EXPORT_DIR}/nic-ipv6-outbound-reference.json"
@@ -707,22 +1030,33 @@ run_unlock_check_target() {
     loc="$(echo "${trace}" | awk -F= '$1=="loc"{print $2}')"
     echo -e "  出口信息 : IP=${CYAN}${ip_addr}${NC}  地区=${CYAN}${loc}${NC}  WARP=${GREEN}${warp_st}${NC}"
 
-    # 2. ChatGPT / OpenAI 检测
-    local oai_web oai_api
+    # 2. ChatGPT / OpenAI / Sora 检测
+    local oai_web oai_api sora_code
     oai_web="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
         -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
         "https://chatgpt.com/cdn-cgi/trace" 2>/dev/null || echo "000")"
     oai_api="$(curl -s --max-time 8 "${extra_args[@]}" "https://api.openai.com/v1/models" 2>/dev/null || true)"
     if echo "${oai_api}" | grep -qi "unsupported_country_region_territory"; then
-        echo -e "  ChatGPT  : ${RED}未解锁（地区不支持）${NC}"
+        echo -e "  ChatGPT  : ${RED}未解锁（地区不支持: ${loc}）${NC}"
     elif echo "${oai_api}" | grep -qiE "invalid_request_error|missing_bearer|You didn't provide an API key"; then
         if [[ "${oai_web}" == "200" ]]; then
-            echo -e "  ChatGPT  : ${GREEN}已解锁（API + Web 可达）${NC}"
+            echo -e "  ChatGPT  : ${GREEN}已解锁 (${loc} / API + Web 可达)${NC}"
         else
             echo -e "  ChatGPT  : ${YELLOW}API 可用，Web 端可能触发人机验证 (HTTP ${oai_web})${NC}"
         fi
     else
         echo -e "  ChatGPT  : ${YELLOW}状态未知或被风控拦截 (Web HTTP ${oai_web})${NC}"
+    fi
+
+    sora_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
+        -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+        "https://sora.com" 2>/dev/null || echo "000")"
+    if echo "${oai_api}" | grep -qi "unsupported_country_region_territory"; then
+        echo -e "  Sora     : ${RED}未解锁（地区不支持: ${loc}）${NC}"
+    elif [[ "${sora_code}" == "200" || "${sora_code}" == "301" || "${sora_code}" == "302" || "${sora_code}" == "307" ]]; then
+        echo -e "  Sora     : ${GREEN}可达 (${loc} / HTTP ${sora_code})${NC}"
+    else
+        echo -e "  Sora     : ${YELLOW}可能受限或触发盾 (HTTP ${sora_code})${NC}"
     fi
 
     # 3. Claude (Anthropic) 检测
@@ -792,17 +1126,21 @@ run_unlock_check_target() {
 unlock_check_menu() {
     echo ""
     echo -e "${BOLD}=== 流媒体 & AI 解锁检测 ===${NC}"
-    echo "  1) 自动检测当前已启用的 WARP 通道与本机出口"
-    echo "  2) 仅检测 WireProxy Socks5 (127.0.0.1:${SOCKS_PORT})"
-    echo "  3) 仅检测本机直连 / WireGuard 网卡 (IPv4 & IPv6)"
-    echo "  4) 调用社区完整检测脚本 (check.unlock.media)"
+    echo "  1) 自动检测当前所有已启用通道（本机 WARP + 异地 AI 通道 + 本机直连）"
+    echo "  2) 仅检测本机 WireProxy Socks5 (127.0.0.1:${SOCKS_PORT})"
+    echo "  3) 仅检测异地 AI 分流通道 (127.0.0.1:${AI_FWD_PORT})"
+    echo "  4) 仅检测本机直连 / WireGuard 网卡 (IPv4 & IPv6)"
+    echo "  5) 调用社区完整检测脚本 (check.unlock.media)"
     echo "  0) 返回"
-    read -rp "请选择 [0-4]: " c_choice
+    read -rp "请选择 [0-5]: " c_choice
 
     case "${c_choice}" in
         1)
             if systemctl is-active --quiet "${WIREPROXY_SERVICE}" 2>/dev/null; then
-                run_unlock_check_target "WireProxy Socks5 (127.0.0.1:${SOCKS_PORT})" -x "socks5h://127.0.0.1:${SOCKS_PORT}"
+                run_unlock_check_target "本机 WARP WireProxy (127.0.0.1:${SOCKS_PORT})" -x "socks5h://127.0.0.1:${SOCKS_PORT}"
+            fi
+            if systemctl is-active --quiet "${AI_FWD_SERVICE}" 2>/dev/null; then
+                run_unlock_check_target "异地 AI 分流通道 (127.0.0.1:${AI_FWD_PORT})" -x "socks5h://127.0.0.1:${AI_FWD_PORT}"
             fi
             run_unlock_check_target "本机/网卡 IPv4 出口" -4
             run_unlock_check_target "本机/网卡 IPv6 出口" -6
@@ -812,13 +1150,20 @@ unlock_check_menu() {
                 log_warn "WireProxy 服务当前未运行。"
                 return 1
             fi
-            run_unlock_check_target "WireProxy Socks5 (127.0.0.1:${SOCKS_PORT})" -x "socks5h://127.0.0.1:${SOCKS_PORT}"
+            run_unlock_check_target "本机 WARP WireProxy (127.0.0.1:${SOCKS_PORT})" -x "socks5h://127.0.0.1:${SOCKS_PORT}"
             ;;
         3)
+            if ! systemctl is-active --quiet "${AI_FWD_SERVICE}" 2>/dev/null; then
+                log_warn "AI 异地分流端服务当前未运行。"
+                return 1
+            fi
+            run_unlock_check_target "异地 AI 分流通道 (127.0.0.1:${AI_FWD_PORT})" -x "socks5h://127.0.0.1:${AI_FWD_PORT}"
+            ;;
+        4)
             run_unlock_check_target "本机/网卡 IPv4 出口" -4
             run_unlock_check_target "本机/网卡 IPv6 出口" -6
             ;;
-        4)
+        5)
             log_info "正在运行 RegionRestrictionCheck..."
             bash <(curl -L -s check.unlock.media)
             ;;
@@ -915,6 +1260,8 @@ refresh_account_or_ip() {
             pushd "${WORK_DIR}" >/dev/null || return 1
             if "${WGCF_BIN}" update && "${WGCF_BIN}" generate; then
                 popd >/dev/null || true
+                HAS_WARP_PLUS="true"
+                save_settings
                 if [[ -f "${WIREPROXY_CONF}" ]]; then
                     build_wireproxy_config && systemctl restart "${WIREPROXY_SERVICE}" 2>/dev/null || true
                 fi
@@ -932,17 +1279,1301 @@ refresh_account_or_ip() {
     esac
 }
 
+# -------------------------- 自动巡检与自动换 IP 守护 --------------------------
+watchdog_log() {
+    local ts msg
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    msg="[${ts}] $*"
+    echo "${msg}"
+    echo "${msg}" >> "${WATCHDOG_LOG}" 2>/dev/null || true
+    # 防止日志无限增长，保留最近 1000 行
+    if [[ -f "${WATCHDOG_LOG}" ]] && (( $(wc -l < "${WATCHDOG_LOG}") > 1200 )); then
+        tail -n 1000 "${WATCHDOG_LOG}" > "${WATCHDOG_LOG}.tmp" && mv -f "${WATCHDOG_LOG}.tmp" "${WATCHDOG_LOG}"
+    fi
+}
+
+check_single_target() {
+    local target="$1"
+    shift
+    local extra_args=("$@")
+
+    case "${target}" in
+        warp)
+            local trace warp_st
+            trace="$(curl -fsSL --max-time 8 "${extra_args[@]}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+            warp_st="$(echo "${trace}" | awk -F= '$1=="warp"{print $2}')"
+            [[ "${warp_st}" == "on" || "${warp_st}" == "plus" ]]
+            ;;
+        chatgpt)
+            local oai_api
+            oai_api="$(curl -s --max-time 8 "${extra_args[@]}" "https://api.openai.com/v1/models" 2>/dev/null || true)"
+            if echo "${oai_api}" | grep -qi "unsupported_country_region_territory"; then
+                return 1
+            fi
+            echo "${oai_api}" | grep -qiE "invalid_request_error|missing_bearer|You didn't provide an API key"
+            ;;
+        claude)
+            local claude_hdr claude_code
+            claude_hdr="$(curl -sI --max-time 8 "${extra_args[@]}" \
+                -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+                "https://claude.ai/login" 2>/dev/null || true)"
+            claude_code="$(echo "${claude_hdr}" | awk 'NR==1{print $2}')"
+            ! echo "${claude_hdr}" | grep -qi "unavailable" && [[ "${claude_code}" == "200" || "${claude_code}" == "302" || "${claude_code}" == "307" ]]
+            ;;
+        gemini)
+            local gem_body
+            gem_body="$(curl -sL --max-time 8 "${extra_args[@]}" \
+                -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+                "https://gemini.google.com" 2>/dev/null || true)"
+            echo "${gem_body}" | grep -q "45631641,null,true"
+            ;;
+        netflix_orig)
+            local nf_orig
+            nf_orig="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
+                -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+                "https://www.netflix.com/title/80018499" 2>/dev/null || echo "000")"
+            [[ "${nf_orig}" == "200" ]]
+            ;;
+        netflix_full)
+            local nf_full
+            nf_full="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
+                -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+                "https://www.netflix.com/title/81280792" 2>/dev/null || echo "000")"
+            [[ "${nf_full}" == "200" ]]
+            ;;
+        disney)
+            local dp_loc dp_code
+            dp_loc="$(curl -sI --max-time 8 "${extra_args[@]}" \
+                -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+                "https://www.disneyplus.com/" 2>/dev/null || true)"
+            dp_code="$(echo "${dp_loc}" | awk 'NR==1{print $2}')"
+            ! echo "${dp_loc}" | grep -qi "unavailable" && [[ "${dp_code}" == "200" || "${dp_code}" == "301" || "${dp_code}" == "302" || "${dp_code}" == "307" ]]
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+get_active_probe_args() {
+    PROBE_CHANNEL=""
+    PROBE_ARGS=()
+
+    if systemctl is-active --quiet "${WIREPROXY_SERVICE}" 2>/dev/null; then
+        PROBE_CHANNEL="WireProxy (127.0.0.1:${SOCKS_PORT})"
+        PROBE_ARGS=(-x "socks5h://127.0.0.1:${SOCKS_PORT}")
+        return 0
+    fi
+
+    if systemctl is-active --quiet "${WG_SERVICE}" 2>/dev/null; then
+        if [[ "${WG_MODE}" == "ipv6" ]]; then
+            PROBE_CHANNEL="WireGuard 网卡 (${WG_IFACE} IPv6)"
+            PROBE_ARGS=(-6)
+        else
+            PROBE_CHANNEL="WireGuard 网卡 (${WG_IFACE} IPv4)"
+            PROBE_ARGS=(-4)
+        fi
+        return 0
+    fi
+
+    return 1
+}
+
+check_all_watchdog_targets() {
+    local -a extra_args=("$@")
+    local failed_list=()
+    local IFS=','
+    local targets=()
+    read -ra targets <<< "${WATCHDOG_TARGETS}"
+
+    # 始终先校验 WARP 隧道自身连通
+    if ! check_single_target "warp" "${extra_args[@]}"; then
+        echo "warp"
+        return 1
+    fi
+
+    for t in "${targets[@]}"; do
+        t="$(echo "${t}" | xargs)"
+        [[ -z "${t}" ]] && continue
+        if ! check_single_target "${t}" "${extra_args[@]}"; then
+            failed_list+=("${t}")
+        fi
+    done
+
+    if [[ ${#failed_list[@]} -gt 0 ]]; then
+        local IFS=','
+        echo "${failed_list[*]}"
+        return 1
+    fi
+    return 0
+}
+
+pick_next_warp_endpoint() {
+    detect_host_network
+    local next_idx=$(( ${ENDPOINT_INDEX:-0} + 1 ))
+    if [[ -n "${LOCAL_V4}" || -n "${HOST_V4}" ]]; then
+        ENDPOINT_INDEX=$(( next_idx % ${#WARP_ENDPOINTS_V4[@]} ))
+        NEXT_WARP_ENDPOINT="${WARP_ENDPOINTS_V4[${ENDPOINT_INDEX}]}"
+    else
+        ENDPOINT_INDEX=$(( next_idx % ${#WARP_ENDPOINTS_V6[@]} ))
+        NEXT_WARP_ENDPOINT="${WARP_ENDPOINTS_V6[${ENDPOINT_INDEX}]}"
+    fi
+}
+
+rotate_warp_ip() {
+    local reregister="${1:-false}"
+    NEXT_WARP_ENDPOINT=""
+    pick_next_warp_endpoint
+    local next_ep="${NEXT_WARP_ENDPOINT}"
+
+    if [[ "${reregister}" == "true" && "${HAS_WARP_PLUS}" != "true" ]]; then
+        watchdog_log "执行深度刷新：重新注册免费 WARP 账号并切换 Endpoint -> ${next_ep}"
+        ensure_wgcf_profile true >/dev/null 2>&1 || {
+            watchdog_log "重新注册 WARP 账号失败，回退为仅切换 Endpoint"
+        }
+    else
+        watchdog_log "执行轻量刷新：轮换 Endpoint -> ${next_ep} 并重启服务"
+    fi
+
+    if [[ -f "${WIREPROXY_CONF}" ]] && systemctl is-enabled --quiet "${WIREPROXY_SERVICE}" 2>/dev/null; then
+        build_wireproxy_config "${next_ep}" >/dev/null 2>&1
+        systemctl restart "${WIREPROXY_SERVICE}" 2>/dev/null || true
+    fi
+    if [[ -f "${WG_CONF}" && -n "${WG_MODE}" ]] && systemctl is-enabled --quiet "${WG_SERVICE}" 2>/dev/null; then
+        build_wireguard_nic_config "${WG_MODE}" "${next_ep}" >/dev/null 2>&1
+        systemctl restart "${WG_SERVICE}" 2>/dev/null || true
+    fi
+    save_settings
+}
+
+run_watchdog_once() {
+    load_settings
+
+    # 使用文件锁避免定时任务并发冲突
+    exec 9>"${WATCHDOG_LOCK}"
+    if ! flock -n 9; then
+        watchdog_log "已有巡检任务正在运行，本次跳过。"
+        return 0
+    fi
+
+    if ! get_active_probe_args; then
+        watchdog_log "未检测到运行中的 WireProxy 或 WireGuard 服务，跳过巡检。"
+        return 0
+    fi
+
+    local failed
+    if failed="$(check_all_watchdog_targets "${PROBE_ARGS[@]}")"; then
+        local ip_now
+        ip_now="$(curl -fsSL --max-time 6 "${PROBE_ARGS[@]}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | awk -F= '$1=="ip"{print $2}' || true)"
+        watchdog_log "巡检通过 [${PROBE_CHANNEL}] (目标: ${WATCHDOG_TARGETS} | 当前出口 IP: ${ip_now:-unknown})"
+        return 0
+    fi
+
+    # 3 秒后复测一次，防止偶发网络抖动造成误判重启
+    sleep 3
+    if failed="$(check_all_watchdog_targets "${PROBE_ARGS[@]}")"; then
+        watchdog_log "复测通过 [${PROBE_CHANNEL}]（初次为短暂网络抖动，无需换 IP）"
+        return 0
+    fi
+
+    watchdog_log "检测到解锁异常 [${PROBE_CHANNEL}]，未通过项: ${failed}，开始自动更换 IP（最多尝试 ${WATCHDOG_MAX_RETRIES} 次）..."
+
+    local attempt=1
+    while (( attempt <= WATCHDOG_MAX_RETRIES )); do
+        # 前 2 次仅轮换 Endpoint + 重启；第 3 次起（非 WARP+）重新注册新账号
+        if (( attempt >= 3 )); then
+            rotate_warp_ip true
+        else
+            rotate_warp_ip false
+        fi
+
+        sleep "${WATCHDOG_COOLDOWN}"
+        get_active_probe_args || true
+
+        if failed="$(check_all_watchdog_targets "${PROBE_ARGS[@]}")"; then
+            local new_ip
+            new_ip="$(curl -fsSL --max-time 6 "${PROBE_ARGS[@]}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | awk -F= '$1=="ip"{print $2}' || true)"
+            watchdog_log "第 ${attempt}/${WATCHDOG_MAX_RETRIES} 次换 IP 成功！所有目标 (${WATCHDOG_TARGETS}) 已恢复解锁，新出口 IP: ${new_ip:-unknown}"
+            return 0
+        fi
+
+        watchdog_log "第 ${attempt}/${WATCHDOG_MAX_RETRIES} 次尝试仍未全部解锁（未通过项: ${failed}）"
+        attempt=$((attempt + 1))
+    done
+
+    watchdog_log "已达最大重试次数 (${WATCHDOG_MAX_RETRIES})，本轮结束，将在下个周期 (${WATCHDOG_INTERVAL}) 继续巡检。"
+    return 1
+}
+
+install_watchdog_timer() {
+    cat > "${WATCHDOG_UNIT}" <<EOF
+[Unit]
+Description=WARP Unlock Auto-Check and IP Rotation Watchdog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${SELF_BIN} watchdog
+EOF
+
+    cat > "${WATCHDOG_TIMER_UNIT}" <<EOF
+[Unit]
+Description=Periodic WARP Unlock Check Timer (${WATCHDOG_INTERVAL})
+
+[Timer]
+OnBootSec=3m
+OnUnitActiveSec=${WATCHDOG_INTERVAL}
+AccuracySec=1m
+Unit=${WATCHDOG_SERVICE}.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable --now "${WATCHDOG_SERVICE}.timer" >/dev/null 2>&1
+}
+
+disable_watchdog_timer() {
+    if systemctl list-unit-files | grep -q "^${WATCHDOG_SERVICE}.timer"; then
+        systemctl stop "${WATCHDOG_SERVICE}.timer" 2>/dev/null || true
+        systemctl disable "${WATCHDOG_SERVICE}.timer" 2>/dev/null || true
+    fi
+    rm -f "${WATCHDOG_UNIT}" "${WATCHDOG_TIMER_UNIT}"
+    systemctl daemon-reload
+}
+
+watchdog_manage_menu() {
+    echo ""
+    echo -e "${BOLD}=== 自动巡检 & 掉解锁自动换 IP (systemd timer) ===${NC}"
+    if systemctl is-active --quiet "${WATCHDOG_SERVICE}.timer" 2>/dev/null; then
+        echo -e "  当前状态 : ${GREEN}已开启${NC}（每 ${CYAN}${WATCHDOG_INTERVAL}${NC} 巡检一次）"
+    else
+        echo -e "  当前状态 : ${YELLOW}未开启${NC}"
+    fi
+    echo -e "  监控目标 : ${CYAN}${WATCHDOG_TARGETS}${NC}"
+    echo -e "  单轮重试 : 最多 ${CYAN}${WATCHDOG_MAX_RETRIES}${NC} 次（前2次轮换Endpoint，第3次起自动换新免费账号）"
+    echo ""
+    echo "  1) 开启 / 重新配置自动巡检与自动换 IP"
+    echo "  2) 立即手动执行一次自动巡检（掉解锁即换 IP）"
+    echo "  3) 查看最近巡检与换 IP 日志"
+    echo "  4) 关闭自动巡检定时器"
+    echo "  0) 返回"
+    read -rp "请选择 [0-4]: " w_choice
+
+    case "${w_choice}" in
+        1)
+            echo ""
+            echo "请选择需要监控的解锁目标（不建议加太多严风控平台以免频繁重启）："
+            echo "  1) 仅监控 ChatGPT（最稳）"
+            echo "  2) ChatGPT + Netflix 自制剧（推荐，默认）"
+            echo "  3) ChatGPT + Netflix 完整解锁（含非自制剧）"
+            echo "  4) ChatGPT + Gemini + Netflix 自制剧"
+            echo "  5) 自定义组合（可选值: chatgpt,gemini,claude,netflix_orig,netflix_full,disney）"
+            read -rp "请选择 [默认 2]: " t_opt
+            case "${t_opt:-2}" in
+                1) WATCHDOG_TARGETS="chatgpt" ;;
+                2) WATCHDOG_TARGETS="chatgpt,netflix_orig" ;;
+                3) WATCHDOG_TARGETS="chatgpt,netflix_full" ;;
+                4) WATCHDOG_TARGETS="chatgpt,gemini,netflix_orig" ;;
+                5)
+                    read -rp "请输入逗号分隔的目标列表 [默认 ${WATCHDOG_TARGETS}]: " custom_t
+                    [[ -n "${custom_t}" ]] && WATCHDOG_TARGETS="${custom_t}"
+                    ;;
+                *) log_err "无效选择"; return 1 ;;
+            esac
+
+            echo ""
+            echo "请选择巡检间隔周期："
+            echo "  1) 每 15 分钟 (15m)"
+            echo "  2) 每 30 分钟 (30m，推荐)"
+            echo "  3) 每 1 小时 (1h)"
+            echo "  4) 每 2 小时 (2h)"
+            read -rp "请选择 [默认 2]: " i_opt
+            case "${i_opt:-2}" in
+                1) WATCHDOG_INTERVAL="15m" ;;
+                2) WATCHDOG_INTERVAL="30m" ;;
+                3) WATCHDOG_INTERVAL="1h" ;;
+                4) WATCHDOG_INTERVAL="2h" ;;
+                *) log_err "无效选择"; return 1 ;;
+            esac
+
+            read -rp "单次掉解锁最多尝试换几次 IP [默认 ${WATCHDOG_MAX_RETRIES}]: " r_opt
+            if [[ -n "${r_opt}" ]]; then
+                if [[ "${r_opt}" =~ ^[0-9]+$ ]] && (( r_opt >= 1 && r_opt <= 15 )); then
+                    WATCHDOG_MAX_RETRIES="${r_opt}"
+                else
+                    log_warn "次数超出 1-15 范围，保持默认 ${WATCHDOG_MAX_RETRIES}"
+                fi
+            fi
+
+            save_settings
+            install_watchdog_timer
+            log_ok "自动巡检守护已开启！每 ${WATCHDOG_INTERVAL} 检测 [${WATCHDOG_TARGETS}]，掉解锁自动换 IP。"
+            ;;
+        2)
+            log_info "正在执行单次巡检与自动修复..."
+            run_watchdog_once
+            ;;
+        3)
+            if [[ -f "${WATCHDOG_LOG}" ]]; then
+                echo -e "${CYAN}--- 最近 30 条巡检日志 (${WATCHDOG_LOG}) ---${NC}"
+                tail -n 30 "${WATCHDOG_LOG}"
+            else
+                log_info "暂无巡检日志文件。"
+            fi
+            echo ""
+            systemctl list-timers "${WATCHDOG_SERVICE}.timer" --no-pager 2>/dev/null || true
+            ;;
+        4)
+            disable_watchdog_timer
+            log_ok "已关闭自动巡检定时器。"
+            ;;
+        0) return 0 ;;
+        *) log_err "无效选择" ;;
+    esac
+}
+
+# -------------------------- AI 异地分流端 & 接收端模块 ------------------------
+install_singbox() {
+    if [[ -x "${SINGBOX_BIN}" ]]; then
+        return 0
+    fi
+    install_base_deps
+    local ver url tmp_dir bin_found
+    ver="$(get_github_latest_tag "SagerNet/sing-box" "${SINGBOX_FALLBACK_VER}")"
+    url="https://github.com/SagerNet/sing-box/releases/download/v${ver}/sing-box-${ver}-linux-${ARCH}.tar.gz"
+    tmp_dir="$(mktemp -d)"
+    log_info "正在下载 sing-box v${ver} (${ARCH}) 用于 AI 加密分流隧道..."
+    if ! curl -fsSL --retry 3 --max-time 90 -o "${tmp_dir}/sing-box.tar.gz" "${url}"; then
+        rm -rf "${tmp_dir}"
+        log_err "下载 sing-box 失败: ${url}"
+        return 1
+    fi
+    tar -xzf "${tmp_dir}/sing-box.tar.gz" -C "${tmp_dir}"
+    bin_found="$(find "${tmp_dir}" -type f -name "sing-box" | head -n1)"
+    if [[ -z "${bin_found}" ]]; then
+        rm -rf "${tmp_dir}"
+        log_err "解压 sing-box 失败，未找到可执行文件"
+        return 1
+    fi
+    mv -f "${bin_found}" "${SINGBOX_BIN}"
+    chmod +x "${SINGBOX_BIN}"
+    rm -rf "${tmp_dir}"
+    log_ok "sing-box 安装完成: ${SINGBOX_BIN}"
+}
+
+ensure_iptables() {
+    if command -v iptables >/dev/null 2>&1; then
+        return 0
+    fi
+    log_info "正在安装 iptables 用于接收端 IP 白名单..."
+    case "${PKG_MGR}" in
+        apt)
+            apt-get update -y >/dev/null 2>&1
+            apt-get install -y iptables >/dev/null 2>&1
+            ;;
+        dnf|yum)
+            ${PKG_MGR} install -y iptables >/dev/null 2>&1
+            ;;
+    esac
+    command -v iptables >/dev/null 2>&1
+}
+
+gen_random_password() {
+    tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24 || echo "WarpAI$(date +%s)Key"
+}
+
+sanitize_ip() {
+    local raw="$1"
+    raw="$(echo "${raw}" | xargs)"
+    raw="${raw#[}"
+    raw="${raw%]}"
+    echo "${raw}"
+}
+
+is_valid_ip_or_cidr() {
+    local ip="$1"
+    [[ "${ip}" =~ ^[0-9a-fA-F.:]+(/[0-9]{1,3})?$ ]] && [[ "${ip}" != *"|"* && "${ip}" != *'"'* ]]
+}
+
+# ---- 接收端（AI 落地端：如日本 / 新加坡 / 美国 VPS）----
+clear_receiver_firewall() {
+    if command -v iptables >/dev/null 2>&1; then
+        while read -r rule_num; do
+            [[ -n "${rule_num}" ]] && iptables -D INPUT "${rule_num}" 2>/dev/null || true
+        done < <(iptables -L INPUT --line-numbers -n 2>/dev/null | awk -v c="${AI_RECV_FW_CHAIN}" '$2==c{print $1}' | sort -rn)
+        iptables -F "${AI_RECV_FW_CHAIN}" 2>/dev/null || true
+        iptables -X "${AI_RECV_FW_CHAIN}" 2>/dev/null || true
+    fi
+
+    if command -v ip6tables >/dev/null 2>&1; then
+        while read -r rule_num; do
+            [[ -n "${rule_num}" ]] && ip6tables -D INPUT "${rule_num}" 2>/dev/null || true
+        done < <(ip6tables -L INPUT --line-numbers -n 2>/dev/null | awk -v c="${AI_RECV_FW_CHAIN6}" '$2==c{print $1}' | sort -rn)
+        ip6tables -F "${AI_RECV_FW_CHAIN6}" 2>/dev/null || true
+        ip6tables -X "${AI_RECV_FW_CHAIN6}" 2>/dev/null || true
+    fi
+}
+
+apply_receiver_firewall() {
+    load_settings
+    clear_receiver_firewall
+
+    if [[ "${AI_RECV_FW_ENABLED}" != "true" ]]; then
+        return 0
+    fi
+
+    if ! ensure_iptables; then
+        log_warn "系统缺少 iptables，跳过 IP 白名单防火墙配置（仅依赖加密密码鉴权）。"
+        return 0
+    fi
+
+    mkdir -p "${WORK_DIR}"
+    touch "${AI_RECV_ALLOWLIST}"
+
+    # IPv4 独立白名单链
+    iptables -N "${AI_RECV_FW_CHAIN}" 2>/dev/null || true
+    iptables -F "${AI_RECV_FW_CHAIN}"
+    iptables -A "${AI_RECV_FW_CHAIN}" -s 127.0.0.1/32 -j ACCEPT
+
+    # IPv6 独立白名单链（若系统支持 ip6tables）
+    local has_ip6="false"
+    if command -v ip6tables >/dev/null 2>&1; then
+        has_ip6="true"
+        ip6tables -N "${AI_RECV_FW_CHAIN6}" 2>/dev/null || true
+        ip6tables -F "${AI_RECV_FW_CHAIN6}"
+        ip6tables -A "${AI_RECV_FW_CHAIN6}" -s ::1/128 -j ACCEPT
+    fi
+
+    local line ip_entry
+    while IFS= read -r line; do
+        [[ -z "${line}" || "${line}" =~ ^# ]] && continue
+        ip_entry="${line%%|*}"
+        ip_entry="$(sanitize_ip "${ip_entry}")"
+        [[ -z "${ip_entry}" ]] && continue
+        if [[ "${ip_entry}" == *:* ]]; then
+            [[ "${has_ip6}" == "true" ]] && ip6tables -A "${AI_RECV_FW_CHAIN6}" -s "${ip_entry}" -j ACCEPT 2>/dev/null || true
+        else
+            iptables -A "${AI_RECV_FW_CHAIN}" -s "${ip_entry}" -j ACCEPT 2>/dev/null || true
+        fi
+    done < "${AI_RECV_ALLOWLIST}"
+
+    iptables -A "${AI_RECV_FW_CHAIN}" -j DROP
+    iptables -I INPUT 1 -p tcp --dport "${AI_RECV_PORT}" -j "${AI_RECV_FW_CHAIN}"
+    iptables -I INPUT 1 -p udp --dport "${AI_RECV_PORT}" -j "${AI_RECV_FW_CHAIN}"
+
+    if [[ "${has_ip6}" == "true" ]]; then
+        ip6tables -A "${AI_RECV_FW_CHAIN6}" -j DROP
+        ip6tables -I INPUT 1 -p tcp --dport "${AI_RECV_PORT}" -j "${AI_RECV_FW_CHAIN6}"
+        ip6tables -I INPUT 1 -p udp --dport "${AI_RECV_PORT}" -j "${AI_RECV_FW_CHAIN6}"
+    fi
+}
+
+build_ai_receiver_config() {
+    mkdir -p "${WORK_DIR}"
+    local outbound_block final_tag
+    if [[ "${AI_RECV_EGRESS}" == "warp" ]]; then
+        outbound_block=$(cat <<EOF
+    {
+      "type": "socks",
+      "tag": "warp-out",
+      "server": "127.0.0.1",
+      "server_port": ${SOCKS_PORT},
+      "version": "5"
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+EOF
+)
+        final_tag="warp-out"
+    else
+        outbound_block=$(cat <<'EOF'
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+EOF
+)
+        final_tag="direct"
+    fi
+
+    cat > "${AI_RECV_CONF}" <<EOF
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "inbounds": [
+    {
+      "type": "shadowsocks",
+      "tag": "ai-ss-in",
+      "listen": "::",
+      "listen_port": ${AI_RECV_PORT},
+      "method": "aes-256-gcm",
+      "password": "${AI_RECV_PASS}"
+    }
+  ],
+  "outbounds": [
+${outbound_block}
+  ],
+  "route": {
+    "final": "${final_tag}"
+  }
+}
+EOF
+    chmod 600 "${AI_RECV_CONF}"
+
+    if [[ -x "${SINGBOX_BIN}" ]] && ! "${SINGBOX_BIN}" check -c "${AI_RECV_CONF}" >/dev/null 2>&1; then
+        log_err "接收端配置校验失败，请检查 ${AI_RECV_CONF}"
+        "${SINGBOX_BIN}" check -c "${AI_RECV_CONF}" || true
+        return 1
+    fi
+}
+
+install_ai_receiver_service() {
+    cat > "${AI_RECV_UNIT}" <<EOF
+[Unit]
+Description=WARP Unlock AI Remote Receiver Service (sing-box)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=${SELF_BIN} receiver-fw-apply
+ExecStart=${SINGBOX_BIN} run -c ${AI_RECV_CONF}
+ExecStopPost=${SELF_BIN} receiver-fw-clear
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "${AI_RECV_SERVICE}" >/dev/null 2>&1
+    systemctl restart "${AI_RECV_SERVICE}"
+}
+
+list_receiver_allowlist() {
+    mkdir -p "${WORK_DIR}"
+    touch "${AI_RECV_ALLOWLIST}"
+    if [[ ! -s "${AI_RECV_ALLOWLIST}" ]]; then
+        echo -e "  ${YELLOW}(当前白名单为空，若开启了白名单拦截，外部节点暂无法连入)${NC}"
+        return 0
+    fi
+    local idx=1 line ip_part note_part
+    while IFS= read -r line; do
+        [[ -z "${line}" || "${line}" =~ ^# ]] && continue
+        ip_part="${line%%|*}"
+        note_part=""
+        [[ "${line}" == *"|"* ]] && note_part="${line#*|}"
+        if [[ -n "${note_part}" ]]; then
+            echo -e "  ${CYAN}${idx})${NC} ${GREEN}${ip_part}${NC}  (${note_part})"
+        else
+            echo -e "  ${CYAN}${idx})${NC} ${GREEN}${ip_part}${NC}"
+        fi
+        idx=$((idx + 1))
+    done < "${AI_RECV_ALLOWLIST}"
+}
+
+show_receiver_connection_info() {
+    local pub_v4 pub_v6
+    pub_v4="$(curl -4 -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+    pub_v6="$(curl -6 -fsSL --max-time 5 https://api6.ipify.org 2>/dev/null || true)"
+    echo ""
+    echo -e "${YELLOW}=== 接收端对接信息（复制到分流端添加接收端时填写）===${NC}"
+    [[ -n "${pub_v4}" ]] && echo -e "  接收端 IPv4 : ${GREEN}${pub_v4}${NC}"
+    [[ -n "${pub_v6}" ]] && echo -e "  接收端 IPv6 : ${GREEN}${pub_v6}${NC}"
+    echo -e "  监听端口    : ${GREEN}${AI_RECV_PORT}${NC}"
+    echo -e "  加密方式    : ${CYAN}aes-256-gcm${NC}"
+    echo -e "  连接密码    : ${GREEN}${AI_RECV_PASS}${NC}"
+    echo -e "  出口模式    : ${CYAN}${AI_RECV_EGRESS}${NC} (direct=本机直连 / warp=走本机WARP)"
+    echo -e "  IP 白名单   : ${CYAN}${AI_RECV_FW_ENABLED}${NC}"
+    echo -e "${YELLOW}====================================================${NC}"
+}
+
+setup_ai_receiver() {
+    echo ""
+    echo -e "${BOLD}=== 部署 / 重新配置 AI 异地接收端（运行在 JP / SG / US 落地机）===${NC}"
+    install_singbox || return 1
+
+    local old_port="${AI_RECV_PORT}"
+    read -rp "请输入接收端公网监听端口 [默认 ${AI_RECV_PORT}]: " in_port
+    if [[ -n "${in_port}" ]]; then
+        if [[ ! "${in_port}" =~ ^[0-9]+$ ]] || (( in_port < 1024 || in_port > 65535 )); then
+            log_err "无效端口号（1024-65535）。"
+            return 1
+        fi
+        AI_RECV_PORT="${in_port}"
+    fi
+
+    [[ -z "${AI_RECV_PASS}" ]] && AI_RECV_PASS="$(gen_random_password)"
+    read -rp "请输入加密连接密码 [回车使用当前/自动生成: ${AI_RECV_PASS}]: " in_pass
+    if [[ -n "${in_pass}" ]]; then
+        if [[ "${in_pass}" == *'"'* || "${in_pass}" == *"|"* || "${in_pass}" == *'\\'* ]]; then
+            log_err "密码不能包含双引号、反斜杠或竖线。"
+            return 1
+        fi
+        AI_RECV_PASS="${in_pass}"
+    fi
+
+    echo "请选择接收端的 AI 流量出口方式："
+    echo "  1) 本机原生 IP 直连（推荐：本机 JP/SG/US IP 已解锁 AI 时选此项）"
+    echo "  2) 走接收端本机 WARP WireProxy (127.0.0.1:${SOCKS_PORT})（机房 IP 被封时选此项）"
+    read -rp "请选择 [默认 1]: " e_opt
+    case "${e_opt:-1}" in
+        1) AI_RECV_EGRESS="direct" ;;
+        2)
+            AI_RECV_EGRESS="warp"
+            if ! systemctl is-active --quiet "${WIREPROXY_SERVICE}" 2>/dev/null; then
+                log_warn "提示：接收端本机 WireProxy 尚未运行，请记得在主菜单选 [1] 安装启动 WARP WireProxy。"
+            fi
+            ;;
+        *) log_err "无效选择"; return 1 ;;
+    esac
+
+    save_settings
+    build_ai_receiver_config || return 1
+    [[ "${old_port}" != "${AI_RECV_PORT}" ]] && clear_receiver_firewall
+    install_ai_receiver_service
+
+    sleep 2
+    if systemctl is-active --quiet "${AI_RECV_SERVICE}"; then
+        log_ok "AI 异地接收端已启动并设为开机自启！"
+        show_receiver_connection_info
+        if [[ ! -s "${AI_RECV_ALLOWLIST}" && "${AI_RECV_FW_ENABLED}" == "true" ]]; then
+            echo ""
+            log_warn "当前启用了 IP 白名单保护且列表为空，请马上选 [2] 添加允许接入的分流端（香港节点）IP！"
+        fi
+    else
+        log_err "AI 接收端启动失败，请检查日志: journalctl -u ${AI_RECV_SERVICE} -n 30 --no-pager"
+        return 1
+    fi
+}
+
+add_receiver_allow_ip() {
+    mkdir -p "${WORK_DIR}"
+    touch "${AI_RECV_ALLOWLIST}"
+    echo ""
+    echo -e "${BOLD}当前已允许的分流端 IP 白名单：${NC}"
+    list_receiver_allowlist
+    echo ""
+    read -rp "请输入要放行的分流端公网 IP（支持单个 IP 或 CIDR，多个可用空格分隔）: " raw_ips
+    [[ -z "${raw_ips}" ]] && { log_warn "未输入 IP，已取消。"; return 0; }
+    read -rp "备注名称（可选，如 香港01）: " note
+    note="${note//|/}"
+
+    local added=0 ip_item clean_ip
+    for ip_item in ${raw_ips}; do
+        clean_ip="$(sanitize_ip "${ip_item}")"
+        if ! is_valid_ip_or_cidr "${clean_ip}"; then
+            log_warn "跳过非法 IP 格式: ${ip_item}"
+            continue
+        fi
+        if grep -qE "^${clean_ip}(\||$)" "${AI_RECV_ALLOWLIST}"; then
+            log_warn "IP 已存在于白名单中: ${clean_ip}"
+            continue
+        fi
+        if [[ -n "${note}" ]]; then
+            echo "${clean_ip}|${note}" >> "${AI_RECV_ALLOWLIST}"
+        else
+            echo "${clean_ip}" >> "${AI_RECV_ALLOWLIST}"
+        fi
+        log_ok "已添加白名单 IP: ${clean_ip}"
+        added=$((added + 1))
+    done
+
+    if (( added > 0 )); then
+        apply_receiver_firewall
+        log_ok "防火墙白名单已实时刷新生效！"
+    fi
+}
+
+delete_receiver_allow_ip() {
+    mkdir -p "${WORK_DIR}"
+    touch "${AI_RECV_ALLOWLIST}"
+    echo ""
+    echo -e "${BOLD}当前已允许的分流端 IP 白名单：${NC}"
+    list_receiver_allowlist
+    [[ ! -s "${AI_RECV_ALLOWLIST}" ]] && return 0
+
+    echo ""
+    read -rp "请输入要删除的编号或 IP 地址（输入 0 取消）: " del_target
+    [[ -z "${del_target}" || "${del_target}" == "0" ]] && return 0
+
+    local tmp_file
+    tmp_file="$(mktemp)"
+    local removed=0
+    if [[ "${del_target}" =~ ^[0-9]+$ ]]; then
+        local idx=1 line
+        while IFS= read -r line; do
+            [[ -z "${line}" || "${line}" =~ ^# ]] && continue
+            if (( idx == del_target )); then
+                log_ok "已删除白名单项: ${line}"
+                removed=1
+            else
+                echo "${line}" >> "${tmp_file}"
+            fi
+            idx=$((idx + 1))
+        done < "${AI_RECV_ALLOWLIST}"
+    else
+        del_target="$(sanitize_ip "${del_target}")"
+        local line ip_part
+        while IFS= read -r line; do
+            [[ -z "${line}" || "${line}" =~ ^# ]] && continue
+            ip_part="${line%%|*}"
+            if [[ "${ip_part}" == "${del_target}" ]]; then
+                log_ok "已删除白名单 IP: ${ip_part}"
+                removed=1
+            else
+                echo "${line}" >> "${tmp_file}"
+            fi
+        done < "${AI_RECV_ALLOWLIST}"
+    fi
+
+    mv -f "${tmp_file}" "${AI_RECV_ALLOWLIST}"
+    if (( removed == 1 )); then
+        apply_receiver_firewall
+        log_ok "防火墙白名单已实时刷新生效！"
+    else
+        log_warn "未找到匹配的编号或 IP。"
+    fi
+}
+
+uninstall_ai_receiver() {
+    clear_receiver_firewall
+    if systemctl list-unit-files | grep -q "^${AI_RECV_SERVICE}.service"; then
+        systemctl stop "${AI_RECV_SERVICE}" 2>/dev/null || true
+        systemctl disable "${AI_RECV_SERVICE}" 2>/dev/null || true
+    fi
+    rm -f "${AI_RECV_UNIT}" "${AI_RECV_CONF}" "${AI_RECV_ALLOWLIST}"
+    systemctl daemon-reload
+    log_ok "AI 异地接收端已卸载（不影响本机 WARP 服务）。"
+}
+
+ai_receiver_menu() {
+    while true; do
+        load_settings
+        local recv_st fw_cnt=0
+        if systemctl is-active --quiet "${AI_RECV_SERVICE}" 2>/dev/null; then
+            recv_st="${GREEN}运行中${NC} (端口: ${AI_RECV_PORT}, 出口: ${AI_RECV_EGRESS})"
+        elif [[ -f "${AI_RECV_UNIT}" ]]; then
+            recv_st="${YELLOW}已停止${NC}"
+        else
+            recv_st="${RED}未安装${NC}"
+        fi
+        [[ -f "${AI_RECV_ALLOWLIST}" ]] && fw_cnt="$(grep -cve '^\s*$\|^#' "${AI_RECV_ALLOWLIST}" 2>/dev/null || echo 0)"
+
+        echo ""
+        echo -e "${CYAN}----------------------------------------------------------------${NC}"
+        echo -e "${BOLD}  AI 异地接收端管理（部署在日本 / 新加坡 / 美国落地机）${NC}"
+        echo -e "  接收端状态 : ${recv_st}"
+        echo -e "  白名单拦截 : ${CYAN}${AI_RECV_FW_ENABLED}${NC}（已授权分流端 IP 数: ${GREEN}${fw_cnt}${NC}）"
+        echo -e "${CYAN}----------------------------------------------------------------${NC}"
+        echo "  1) 安装 / 重新配置 AI 接收端（端口 / 密码 / 出口模式）"
+        echo "  2) 增加允许接入的分流端 IP（白名单）"
+        echo "  3) 删除已授权的分流端 IP（白名单）"
+        echo "  4) 查看白名单列表与接收端对接信息（IP / 端口 / 密码）"
+        echo "  5) 切换接收端出口模式（本机直连 <-> 本机 WARP）"
+        echo "  6) 开启 / 关闭 IP 白名单防火墙拦截"
+        echo "  7) 重启接收端 / 查看运行状态与日志"
+        echo "  8) 卸载 AI 接收端（不影响本机 WARP）"
+        echo "  0) 返回主菜单"
+        read -rp "请选择 [0-8]: " r_opt
+
+        case "${r_opt}" in
+            1) setup_ai_receiver ;;
+            2) add_receiver_allow_ip ;;
+            3) delete_receiver_allow_ip ;;
+            4)
+                echo ""
+                echo -e "${BOLD}已授权分流端 IP 白名单：${NC}"
+                list_receiver_allowlist
+                [[ -n "${AI_RECV_PASS}" ]] && show_receiver_connection_info
+                ;;
+            5)
+                if [[ "${AI_RECV_EGRESS}" == "direct" ]]; then
+                    AI_RECV_EGRESS="warp"
+                else
+                    AI_RECV_EGRESS="direct"
+                fi
+                save_settings
+                if [[ -f "${AI_RECV_UNIT}" ]]; then
+                    build_ai_receiver_config && systemctl restart "${AI_RECV_SERVICE}"
+                    log_ok "已切换接收端出口模式为: ${AI_RECV_EGRESS}"
+                else
+                    log_info "已记录出口模式为 ${AI_RECV_EGRESS}，请先选 [1] 安装接收端。"
+                fi
+                ;;
+            6)
+                if [[ "${AI_RECV_FW_ENABLED}" == "true" ]]; then
+                    AI_RECV_FW_ENABLED="false"
+                    save_settings
+                    clear_receiver_firewall
+                    log_warn "已关闭 IP 白名单拦截（当前仅依赖加密密码鉴权）。"
+                else
+                    AI_RECV_FW_ENABLED="true"
+                    save_settings
+                    apply_receiver_firewall
+                    log_ok "已开启 IP 白名单拦截并刷新防火墙规则。"
+                fi
+                ;;
+            7)
+                if [[ -f "${AI_RECV_UNIT}" ]]; then
+                    systemctl restart "${AI_RECV_SERVICE}" && log_ok "AI 接收端已重启"
+                    systemctl status "${AI_RECV_SERVICE}" --no-pager || true
+                    echo ""
+                    journalctl -u "${AI_RECV_SERVICE}" -n 15 --no-pager || true
+                else
+                    log_warn "尚未安装 AI 接收端。"
+                fi
+                ;;
+            8)
+                read -rp "确认卸载 AI 接收端？[y/N]: " yn
+                [[ "${yn,,}" == "y" ]] && uninstall_ai_receiver
+                ;;
+            0) return 0 ;;
+            *) log_err "无效选择" ;;
+        esac
+    done
+}
+
+# ---- 分流端（转发端：如香港 xboard-node 节点）----
+list_forwarder_peers() {
+    mkdir -p "${WORK_DIR}"
+    touch "${AI_FWD_PEERS}"
+    if [[ ! -s "${AI_FWD_PEERS}" ]]; then
+        echo -e "  ${YELLOW}(尚未添加任何 AI 异地接收端)${NC}"
+        return 0
+    fi
+    local idx=1 line p_name p_ip p_port p_pass mark
+    while IFS='|' read -r p_name p_ip p_port p_pass; do
+        [[ -z "${p_name}" || "${p_name}" =~ ^# ]] && continue
+        mark=""
+        if [[ "${AI_FWD_MODE}" == "auto" ]]; then
+            mark=" ${CYAN}[自动容灾组]${NC}"
+        elif [[ "${AI_FWD_ACTIVE}" == "${p_name}" ]]; then
+            mark=" ${GREEN}[当前主用]${NC}"
+        fi
+        echo -e "  ${CYAN}${idx})${NC} ${BOLD}${p_name}${NC} -> ${GREEN}${p_ip}:${p_port}${NC}${mark}"
+        idx=$((idx + 1))
+    done < "${AI_FWD_PEERS}"
+}
+
+build_ai_forwarder_config() {
+    mkdir -p "${WORK_DIR}"
+    touch "${AI_FWD_PEERS}"
+
+    local peer_names=() peer_ips=() peer_ports=() peer_passes=()
+    local p_name p_ip p_port p_pass
+    while IFS='|' read -r p_name p_ip p_port p_pass; do
+        [[ -z "${p_name}" || "${p_name}" =~ ^# ]] && continue
+        peer_names+=("${p_name}")
+        peer_ips+=("${p_ip}")
+        peer_ports+=("${p_port}")
+        peer_passes+=("${p_pass}")
+    done < "${AI_FWD_PEERS}"
+
+    if [[ ${#peer_names[@]} -eq 0 ]]; then
+        log_warn "接收端列表为空，无法生成分流端配置。"
+        return 1
+    fi
+
+    # 校验当前主用是否存在，不存在则默认第一个
+    local active_tag="peer-1"
+    local found_active="false"
+    local i
+    for (( i=0; i<${#peer_names[@]}; i++ )); do
+        if [[ "${peer_names[$i]}" == "${AI_FWD_ACTIVE}" ]]; then
+            active_tag="peer-$((i + 1))"
+            found_active="true"
+            break
+        fi
+    done
+    if [[ "${found_active}" == "false" ]]; then
+        AI_FWD_ACTIVE="${peer_names[0]}"
+        active_tag="peer-1"
+    fi
+
+    # 拼接 outbounds JSON
+    local outbounds_json=""
+    local tag_list_json=""
+    for (( i=0; i<${#peer_names[@]}; i++ )); do
+        local tag="peer-$((i + 1))"
+        [[ -n "${outbounds_json}" ]] && outbounds_json+=","$'\n'
+        [[ -n "${tag_list_json}" ]] && tag_list_json+=", "
+        tag_list_json+="\"${tag}\""
+        outbounds_json+=$(cat <<EOF
+    {
+      "type": "shadowsocks",
+      "tag": "${tag}",
+      "server": "${peer_ips[$i]}",
+      "server_port": ${peer_ports[$i]},
+      "method": "aes-256-gcm",
+      "password": "${peer_passes[$i]}"
+    }
+EOF
+)
+    done
+
+    local final_tag="${active_tag}"
+    if [[ "${AI_FWD_MODE}" == "auto" && ${#peer_names[@]} -ge 2 ]]; then
+        outbounds_json+=","$'\n'
+        outbounds_json+=$(cat <<EOF
+    {
+      "type": "urltest",
+      "tag": "ai-auto",
+      "outbounds": [${tag_list_json}],
+      "url": "https://www.gstatic.com/generate_204",
+      "interval": "3m",
+      "tolerance": 150
+    }
+EOF
+)
+        final_tag="ai-auto"
+    fi
+
+    cat > "${AI_FWD_CONF}" <<EOF
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "inbounds": [
+    {
+      "type": "socks",
+      "tag": "ai-socks-in",
+      "listen": "127.0.0.1",
+      "listen_port": ${AI_FWD_PORT}
+    }
+  ],
+  "outbounds": [
+${outbounds_json},
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "final": "${final_tag}"
+  }
+}
+EOF
+    chmod 600 "${AI_FWD_CONF}"
+
+    if [[ -x "${SINGBOX_BIN}" ]] && ! "${SINGBOX_BIN}" check -c "${AI_FWD_CONF}" >/dev/null 2>&1; then
+        log_err "分流端配置校验失败，请检查 ${AI_FWD_CONF}"
+        "${SINGBOX_BIN}" check -c "${AI_FWD_CONF}" || true
+        return 1
+    fi
+}
+
+install_ai_forwarder_service() {
+    cat > "${AI_FWD_UNIT}" <<EOF
+[Unit]
+Description=WARP Unlock AI Remote Forwarder Service (sing-box)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${SINGBOX_BIN} run -c ${AI_FWD_CONF}
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "${AI_FWD_SERVICE}" >/dev/null 2>&1
+    systemctl restart "${AI_FWD_SERVICE}"
+}
+
+apply_and_reload_forwarder() {
+    install_singbox || return 1
+    if ! build_ai_forwarder_config; then
+        if systemctl is-active --quiet "${AI_FWD_SERVICE}" 2>/dev/null; then
+            systemctl stop "${AI_FWD_SERVICE}" 2>/dev/null || true
+        fi
+        return 1
+    fi
+    save_settings
+    install_ai_forwarder_service
+    generate_xboard_configs >/dev/null 2>&1
+    sleep 2
+    if systemctl is-active --quiet "${AI_FWD_SERVICE}"; then
+        log_ok "AI 异地分流端已生效！本地监听: 127.0.0.1:${AI_FWD_PORT}"
+    else
+        log_err "AI 异地分流端启动失败，请查看: journalctl -u ${AI_FWD_SERVICE} -n 25 --no-pager"
+        return 1
+    fi
+}
+
+add_forwarder_peer() {
+    mkdir -p "${WORK_DIR}"
+    touch "${AI_FWD_PEERS}"
+    echo ""
+    echo -e "${BOLD}=== 增加 AI 异地接收端（如日本 / 新加坡 / 美国落地机）===${NC}"
+    read -rp "请输入接收端公网 IP（支持 IPv4 或 IPv6）: " p_ip
+    p_ip="$(sanitize_ip "${p_ip}")"
+    if [[ -z "${p_ip}" ]] || ! is_valid_ip_or_cidr "${p_ip}" || [[ "${p_ip}" == *"/"* ]]; then
+        log_err "无效的接收端 IP 地址。"
+        return 1
+    fi
+
+    read -rp "请输入接收端监听端口 [默认 41000]: " p_port
+    p_port="${p_port:-41000}"
+    if [[ ! "${p_port}" =~ ^[0-9]+$ ]] || (( p_port < 1 || p_port > 65535 )); then
+        log_err "无效端口。"
+        return 1
+    fi
+
+    read -rp "请输入接收端连接密码: " p_pass
+    if [[ -z "${p_pass}" || "${p_pass}" == *"|"* || "${p_pass}" == *'"'* || "${p_pass}" == *'\\'* ]]; then
+        log_err "密码不能为空，且不能包含双引号、反斜杠或竖线。"
+        return 1
+    fi
+
+    local default_name="AI-${p_ip}"
+    read -rp "请输入该接收端备注名称（如 日本01 / 新加坡01）[默认 ${default_name}]: " p_name
+    p_name="${p_name:-${default_name}}"
+    p_name="${p_name//|/}"
+    p_name="${p_name//\"/}"
+
+    if grep -qE "^${p_name}\|" "${AI_FWD_PEERS}"; then
+        log_warn "备注名称 '${p_name}' 已存在，将覆盖更新为新的 IP 与参数。"
+        local tmp_f
+        tmp_f="$(mktemp)"
+        grep -vE "^${p_name}\|" "${AI_FWD_PEERS}" > "${tmp_f}" || true
+        mv -f "${tmp_f}" "${AI_FWD_PEERS}"
+    fi
+
+    echo "${p_name}|${p_ip}|${p_port}|${p_pass}" >> "${AI_FWD_PEERS}"
+    chmod 600 "${AI_FWD_PEERS}"
+
+    # 自动把新加入的设为当前主用（若当前为 active 模式）
+    if [[ "${AI_FWD_MODE}" != "auto" || -z "${AI_FWD_ACTIVE}" ]]; then
+        AI_FWD_ACTIVE="${p_name}"
+    fi
+
+    log_ok "已保存接收端: ${p_name} (${p_ip}:${p_port})"
+    apply_and_reload_forwarder
+    echo ""
+    log_info "正在测试异地 AI 通道连通性..."
+    local trace loc ip_out
+    trace="$(curl -fsSL --max-time 8 -x "socks5h://127.0.0.1:${AI_FWD_PORT}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+    if [[ -n "${trace}" ]]; then
+        loc="$(echo "${trace}" | awk -F= '$1=="loc"{print $2}')"
+        ip_out="$(echo "${trace}" | awk -F= '$1=="ip"{print $2}')"
+        log_ok "异地 AI 通道连通成功！出口 IP=${ip_out}  地区=${loc}"
+    else
+        log_warn "暂未连通接收端，请确认：1) 接收端已启动；2) 接收端白名单已添加本机公网 IP；3) 云商安全组已放行端口 ${p_port}。"
+    fi
+}
+
+delete_forwarder_peer() {
+    mkdir -p "${WORK_DIR}"
+    touch "${AI_FWD_PEERS}"
+    echo ""
+    echo -e "${BOLD}当前已配置的 AI 异地接收端：${NC}"
+    list_forwarder_peers
+    [[ ! -s "${AI_FWD_PEERS}" ]] && return 0
+
+    echo ""
+    read -rp "请输入要删除的编号或 IP 地址（输入 0 取消）: " del_target
+    [[ -z "${del_target}" || "${del_target}" == "0" ]] && return 0
+
+    local tmp_f
+    tmp_f="$(mktemp)"
+    local removed=0 idx=1 p_name p_ip p_port p_pass
+    while IFS='|' read -r p_name p_ip p_port p_pass; do
+        [[ -z "${p_name}" || "${p_name}" =~ ^# ]] && continue
+        if [[ "${del_target}" =~ ^[0-9]+$ ]] && (( idx == del_target )); then
+            log_ok "已删除接收端: ${p_name} (${p_ip}:${p_port})"
+            removed=1
+        elif [[ "${p_ip}" == "$(sanitize_ip "${del_target}")" || "${p_name}" == "${del_target}" ]]; then
+            log_ok "已删除接收端: ${p_name} (${p_ip}:${p_port})"
+            removed=1
+        else
+            echo "${p_name}|${p_ip}|${p_port}|${p_pass}" >> "${tmp_f}"
+        fi
+        idx=$((idx + 1))
+    done < "${AI_FWD_PEERS}"
+
+    mv -f "${tmp_f}" "${AI_FWD_PEERS}"
+    chmod 600 "${AI_FWD_PEERS}"
+
+    if (( removed == 1 )); then
+        if [[ -s "${AI_FWD_PEERS}" ]]; then
+            apply_and_reload_forwarder
+        else
+            systemctl stop "${AI_FWD_SERVICE}" 2>/dev/null || true
+            AI_FWD_ACTIVE=""
+            save_settings
+            log_warn "接收端列表已清空，已暂停 AI 异地分流端服务。"
+        fi
+    else
+        log_warn "未找到匹配的编号、名称或 IP。"
+    fi
+}
+
+switch_forwarder_target() {
+    mkdir -p "${WORK_DIR}"
+    touch "${AI_FWD_PEERS}"
+    if [[ ! -s "${AI_FWD_PEERS}" ]]; then
+        log_warn "请先添加至少一个接收端。"
+        return 0
+    fi
+    echo ""
+    echo -e "${BOLD}当前接收端列表：${NC}"
+    list_forwarder_peers
+    echo ""
+    echo "  输入对应编号：固定将 AI 分流到该接收端"
+    echo "  输入 auto   ：开启多接收端自动测速与故障转移（2 个及以上接收端时生效）"
+    echo "  输入 0      ：返回"
+    read -rp "请选择: " sw_opt
+    [[ -z "${sw_opt}" || "${sw_opt}" == "0" ]] && return 0
+
+    if [[ "${sw_opt}" == "auto" ]]; then
+        AI_FWD_MODE="auto"
+        apply_and_reload_forwarder
+        return 0
+    fi
+
+    if [[ "${sw_opt}" =~ ^[0-9]+$ ]]; then
+        local idx=1 p_name p_ip p_port p_pass found=""
+        while IFS='|' read -r p_name p_ip p_port p_pass; do
+            [[ -z "${p_name}" || "${p_name}" =~ ^# ]] && continue
+            if (( idx == sw_opt )); then
+                found="${p_name}"
+                break
+            fi
+            idx=$((idx + 1))
+        done < "${AI_FWD_PEERS}"
+        if [[ -n "${found}" ]]; then
+            AI_FWD_MODE="active"
+            AI_FWD_ACTIVE="${found}"
+            apply_and_reload_forwarder
+        else
+            log_err "编号不存在。"
+        fi
+    else
+        log_err "无效输入。"
+    fi
+}
+
+uninstall_ai_forwarder() {
+    if systemctl list-unit-files | grep -q "^${AI_FWD_SERVICE}.service"; then
+        systemctl stop "${AI_FWD_SERVICE}" 2>/dev/null || true
+        systemctl disable "${AI_FWD_SERVICE}" 2>/dev/null || true
+    fi
+    rm -f "${AI_FWD_UNIT}" "${AI_FWD_CONF}" "${AI_FWD_PEERS}"
+    AI_FWD_ACTIVE=""
+    save_settings
+    systemctl daemon-reload
+    log_ok "AI 异地分流端已卸载（不影响本机 WARP 服务）。"
+}
+
+ai_forwarder_menu() {
+    while true; do
+        load_settings
+        local fwd_st target_desc
+        if [[ "${AI_FWD_MODE}" == "auto" ]]; then
+            target_desc="多接收端自动容灾"
+        else
+            target_desc="${AI_FWD_ACTIVE:-未指定}"
+        fi
+        if systemctl is-active --quiet "${AI_FWD_SERVICE}" 2>/dev/null; then
+            fwd_st="${GREEN}运行中${NC} (127.0.0.1:${AI_FWD_PORT} -> ${target_desc})"
+        elif [[ -f "${AI_FWD_UNIT}" ]]; then
+            fwd_st="${YELLOW}已停止${NC}"
+        else
+            fwd_st="${RED}未安装${NC}"
+        fi
+
+        echo ""
+        echo -e "${CYAN}----------------------------------------------------------------${NC}"
+        echo -e "${BOLD}  AI 异地分流端管理（部署在香港等 xboard-node 节点机）${NC}"
+        echo -e "  分流端状态 : ${fwd_st}"
+        echo -e "  流媒体 WARP: ${CYAN}127.0.0.1:${SOCKS_PORT}${NC}（互不影响，独立运行）"
+        echo -e "${CYAN}----------------------------------------------------------------${NC}"
+        echo -e "${BOLD}已配置的接收端列表：${NC}"
+        list_forwarder_peers
+        echo ""
+        echo "  1) 增加接收端 IP（输入接收端 IP / 端口 / 密码，自动生效）"
+        echo "  2) 删除接收端 IP"
+        echo "  3) 切换当前分流目标（指定接收端 / 多接收端自动故障转移）"
+        echo "  4) 修改分流端本地 Socks5 监听端口（当前: ${AI_FWD_PORT}）"
+        echo "  5) 检测异地 AI 通道解锁状态（ChatGPT / Sora / Gemini / Claude）"
+        echo "  6) 查看 xboard-node 双通道分离配置（流媒体->${SOCKS_PORT}，AI->${AI_FWD_PORT}）"
+        echo "  7) 重启分流端 / 查看运行状态与日志"
+        echo "  8) 卸载 AI 分流端（不影响本机 WARP）"
+        echo "  0) 返回主菜单"
+        read -rp "请选择 [0-8]: " f_opt
+
+        case "${f_opt}" in
+            1) add_forwarder_peer ;;
+            2) delete_forwarder_peer ;;
+            3) switch_forwarder_target ;;
+            4)
+                read -rp "请输入新的分流端本地监听端口 [当前 ${AI_FWD_PORT}]: " np
+                if [[ "${np}" =~ ^[0-9]+$ ]] && (( np >= 1024 && np <= 65535 )) && [[ "${np}" != "${SOCKS_PORT}" ]]; then
+                    AI_FWD_PORT="${np}"
+                    save_settings
+                    [[ -s "${AI_FWD_PEERS}" ]] && apply_and_reload_forwarder
+                else
+                    log_err "无效端口，或与本机 WARP 端口 (${SOCKS_PORT}) 冲突。"
+                fi
+                ;;
+            5)
+                if ! systemctl is-active --quiet "${AI_FWD_SERVICE}" 2>/dev/null; then
+                    log_warn "AI 分流端当前未运行，请先选 [1] 添加接收端。"
+                else
+                    run_unlock_check_target "异地 AI 分流通道 (127.0.0.1:${AI_FWD_PORT})" -x "socks5h://127.0.0.1:${AI_FWD_PORT}"
+                fi
+                ;;
+            6) show_xboard_config_menu ;;
+            7)
+                if [[ -f "${AI_FWD_UNIT}" ]]; then
+                    systemctl restart "${AI_FWD_SERVICE}" && log_ok "AI 分流端已重启"
+                    systemctl status "${AI_FWD_SERVICE}" --no-pager || true
+                    echo ""
+                    journalctl -u "${AI_FWD_SERVICE}" -n 15 --no-pager || true
+                else
+                    log_warn "尚未安装 AI 分流端。"
+                fi
+                ;;
+            8)
+                read -rp "确认卸载 AI 分流端？[y/N]: " yn
+                [[ "${yn,,}" == "y" ]] && uninstall_ai_forwarder
+                ;;
+            0) return 0 ;;
+            *) log_err "无效选择" ;;
+        esac
+    done
+}
+
 uninstall_all() {
     echo ""
-    log_warn "即将卸载所有 WARP 服务（WireProxy 与 WireGuard 网卡）、配置文件和快捷命令。"
+    log_warn "即将卸载所有组件（WireProxy、WireGuard 网卡、自动巡检定时器、AI 分流端与接收端）、配置和快捷命令。"
     read -rp "确认完全卸载？[y/N]: " confirm
     [[ "${confirm,,}" != "y" ]] && { log_info "已取消卸载。"; return 0; }
 
-    if systemctl list-unit-files | grep -q "^${WIREPROXY_SERVICE}.service"; then
-        systemctl stop "${WIREPROXY_SERVICE}" 2>/dev/null || true
-        systemctl disable "${WIREPROXY_SERVICE}" 2>/dev/null || true
-    fi
-    rm -f "${WIREPROXY_UNIT}"
+    disable_watchdog_timer
+    clear_receiver_firewall
+
+    for svc in "${WIREPROXY_SERVICE}" "${AI_FWD_SERVICE}" "${AI_RECV_SERVICE}"; do
+        if systemctl list-unit-files | grep -q "^${svc}.service"; then
+            systemctl stop "${svc}" 2>/dev/null || true
+            systemctl disable "${svc}" 2>/dev/null || true
+        fi
+    done
+    rm -f "${WIREPROXY_UNIT}" "${AI_FWD_UNIT}" "${AI_RECV_UNIT}"
 
     if [[ -f "${WG_CONF}" ]]; then
         systemctl stop "${WG_SERVICE}" 2>/dev/null || true
@@ -952,15 +2583,15 @@ uninstall_all() {
 
     systemctl daemon-reload
     rm -rf "${WORK_DIR}"
-    rm -f "${WGCF_BIN}" "${WIREPROXY_BIN}" "${SELF_BIN}"
+    rm -f "${WGCF_BIN}" "${WIREPROXY_BIN}" "${SINGBOX_BIN}" "${SELF_BIN}" "${WATCHDOG_LOG}" "${WATCHDOG_LOCK}"
 
-    log_ok "已完整卸载 WARP 解锁管理脚本及相关服务。"
+    log_ok "已完整卸载 WARP 解锁管理脚本及所有关联服务。"
     exit 0
 }
 
 # -------------------------- 状态面板与主菜单 ----------------------------------
 show_status_header() {
-    local wp_status wg_status
+    local wp_status wg_status wd_status fwd_status recv_status
     if systemctl is-active --quiet "${WIREPROXY_SERVICE}" 2>/dev/null; then
         wp_status="${GREEN}运行中${NC} (127.0.0.1:${SOCKS_PORT})"
     elif [[ -f "${WIREPROXY_UNIT}" ]]; then
@@ -977,12 +2608,41 @@ show_status_header() {
         wg_status="${RED}未安装${NC}"
     fi
 
+    if systemctl is-active --quiet "${WATCHDOG_SERVICE}.timer" 2>/dev/null; then
+        wd_status="${GREEN}已开启${NC} (每 ${WATCHDOG_INTERVAL}, 目标: ${WATCHDOG_TARGETS})"
+    else
+        wd_status="${YELLOW}未开启${NC}"
+    fi
+
+    if systemctl is-active --quiet "${AI_FWD_SERVICE}" 2>/dev/null; then
+        local t_show="${AI_FWD_ACTIVE:-auto}"
+        [[ "${AI_FWD_MODE}" == "auto" ]] && t_show="自动容灾"
+        fwd_status="${GREEN}运行中${NC} (127.0.0.1:${AI_FWD_PORT} -> ${t_show})"
+    elif [[ -f "${AI_FWD_UNIT}" ]]; then
+        fwd_status="${YELLOW}已停止${NC}"
+    else
+        fwd_status="${RED}未安装${NC}"
+    fi
+
+    if systemctl is-active --quiet "${AI_RECV_SERVICE}" 2>/dev/null; then
+        local fw_cnt=0
+        [[ -f "${AI_RECV_ALLOWLIST}" ]] && fw_cnt="$(grep -cve '^\s*$\|^#' "${AI_RECV_ALLOWLIST}" 2>/dev/null || echo 0)"
+        recv_status="${GREEN}运行中${NC} (:${AI_RECV_PORT}, 出口:${AI_RECV_EGRESS}, 白名单:${fw_cnt}个IP)"
+    elif [[ -f "${AI_RECV_UNIT}" ]]; then
+        recv_status="${YELLOW}已停止${NC}"
+    else
+        recv_status="${RED}未安装${NC}"
+    fi
+
     clear 2>/dev/null || true
     echo -e "${CYAN}================================================================${NC}"
-    echo -e "${BOLD}   WARP 流媒体 & AI 解锁一键管理脚本 v${SCRIPT_VERSION} (适配 xboard-node)${NC}"
+    echo -e "${BOLD}   WARP 流媒体 & AI 异地解锁管理脚本 v${SCRIPT_VERSION} (适配 xboard-node)${NC}"
     echo -e "${CYAN}================================================================${NC}"
     echo -e "  WireProxy Socks5 : ${wp_status}"
     echo -e "  WireGuard 网卡   : ${wg_status}"
+    echo -e "  自动巡检换 IP    : ${wd_status}"
+    echo -e "  AI 异地分流端    : ${fwd_status}"
+    echo -e "  AI 异地接收端    : ${recv_status}"
     echo -e "  快捷启动命令     : ${BOLD}warp-unlock${NC}"
     echo -e "${CYAN}----------------------------------------------------------------${NC}"
 }
@@ -991,16 +2651,23 @@ main_menu() {
     while true; do
         load_settings
         show_status_header
+        echo -e "  ${BOLD}[本地 WARP 流媒体 / 基础解锁]${NC}"
         echo "  1. 安装 / 重装 WireProxy 本地 Socks5 模式（推荐，配合 xboard-node）"
         echo "  2. 安装 / 重装 WireGuard 网卡模式（仅 IPv6 / 仅 IPv4 / 双栈）"
-        echo "  3. 查看 / 导出 xboard-node 分流配置（Sing-box / Xray 双内核）"
-        echo "  4. 检测流媒体 & AI 解锁状态（ChatGPT / Claude / Gemini / Netflix / Disney+）"
+        echo "  3. 查看 / 导出 xboard-node 分流配置（双通道分离 / Sing-box / Xray / YAML）"
+        echo "  4. 检测流媒体 & AI 解锁状态（ChatGPT / Sora / Claude / Gemini / Netflix / Disney+）"
         echo "  5. systemd 服务与状态管理（启停 / 重启 / 日志）"
         echo "  6. 刷新 WARP 连接 / 重新注册账号 / 绑定 WARP+ Key"
-        echo "  7. 完全卸载 WARP 及所有配置"
+        echo "  7. 自动巡检 & 掉解锁自动换 IP（无人值守定时守护）"
+        echo ""
+        echo -e "  ${BOLD}[AI 异地解锁分流（流媒体留本地 + AI 转发到 JP/SG/US）]${NC}"
+        echo "  8. AI 异地分流端管理（输入接收端 IP，增删/切换分流目标）"
+        echo "  9. AI 异地接收端管理（落地机部署，增删允许接入的分流端 IP 白名单）"
+        echo ""
+        echo " 10. 完全卸载 WARP 及 AI 异地分流所有组件"
         echo "  0. 退出"
         echo -e "${CYAN}================================================================${NC}"
-        read -rp "请输入选项 [0-7]: " choice
+        read -rp "请输入选项 [0-10]: " choice
 
         case "${choice}" in
             1) setup_wireproxy_mode; pause_menu ;;
@@ -1009,9 +2676,12 @@ main_menu() {
             4) unlock_check_menu; pause_menu ;;
             5) service_manage_menu; pause_menu ;;
             6) refresh_account_or_ip; pause_menu ;;
-            7) uninstall_all ;;
+            7) watchdog_manage_menu; pause_menu ;;
+            8) ai_forwarder_menu ;;
+            9) ai_receiver_menu ;;
+            10) uninstall_all ;;
             0) exit 0 ;;
-            *) log_err "无效输入，请输入 0-7"; sleep 1 ;;
+            *) log_err "无效输入，请输入 0-10"; sleep 1 ;;
         esac
     done
 }
@@ -1033,7 +2703,10 @@ main() {
             ;;
         check)
             if systemctl is-active --quiet "${WIREPROXY_SERVICE}" 2>/dev/null; then
-                run_unlock_check_target "WireProxy Socks5 (127.0.0.1:${SOCKS_PORT})" -x "socks5h://127.0.0.1:${SOCKS_PORT}"
+                run_unlock_check_target "本机 WARP WireProxy (127.0.0.1:${SOCKS_PORT})" -x "socks5h://127.0.0.1:${SOCKS_PORT}"
+            fi
+            if systemctl is-active --quiet "${AI_FWD_SERVICE}" 2>/dev/null; then
+                run_unlock_check_target "异地 AI 分流通道 (127.0.0.1:${AI_FWD_PORT})" -x "socks5h://127.0.0.1:${AI_FWD_PORT}"
             fi
             run_unlock_check_target "本机/网卡 IPv4 出口" -4
             run_unlock_check_target "本机/网卡 IPv6 出口" -6
@@ -1041,15 +2714,32 @@ main() {
         xboard)
             show_xboard_config_menu
             ;;
+        watchdog)
+            run_watchdog_once
+            ;;
+        forwarder)
+            ai_forwarder_menu
+            ;;
+        receiver)
+            ai_receiver_menu
+            ;;
+        receiver-fw-apply)
+            apply_receiver_firewall
+            ;;
+        receiver-fw-clear)
+            clear_receiver_firewall
+            ;;
         restart)
             systemctl is-active --quiet "${WIREPROXY_SERVICE}" 2>/dev/null && systemctl restart "${WIREPROXY_SERVICE}" && log_ok "WireProxy 已重启"
             systemctl is-active --quiet "${WG_SERVICE}" 2>/dev/null && systemctl restart "${WG_SERVICE}" && log_ok "WireGuard 已重启"
+            systemctl is-active --quiet "${AI_FWD_SERVICE}" 2>/dev/null && systemctl restart "${AI_FWD_SERVICE}" && log_ok "AI 分流端已重启"
+            systemctl is-active --quiet "${AI_RECV_SERVICE}" 2>/dev/null && systemctl restart "${AI_RECV_SERVICE}" && log_ok "AI 接收端已重启"
             ;;
         uninstall)
             uninstall_all
             ;;
         *)
-            echo "用法: warp-unlock [menu|status|check|xboard|restart|uninstall]"
+            echo "用法: warp-unlock [menu|status|check|xboard|watchdog|forwarder|receiver|restart|uninstall]"
             exit 1
             ;;
     esac
