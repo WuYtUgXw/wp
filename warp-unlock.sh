@@ -15,7 +15,7 @@
 set -uo pipefail
 
 # -------------------------- 常量与路径定义 ------------------------------------
-readonly SCRIPT_VERSION="2.0.0"
+readonly SCRIPT_VERSION="2.0.1"
 readonly WORK_DIR="/etc/warp-unlock"
 readonly SETTINGS_FILE="${WORK_DIR}/settings.env"
 readonly WGCF_BIN="/usr/local/bin/wgcf"
@@ -50,19 +50,22 @@ readonly AI_RECV_ALLOWLIST="${WORK_DIR}/ai-receiver-allowlist.txt"
 readonly AI_RECV_FW_CHAIN="WARP_AI_ALLOW"
 readonly AI_RECV_FW_CHAIN6="WARP_AI_ALLOW6"
 
-# Cloudflare WARP 官方 Anycast Endpoint 轮换池
+# Cloudflare WARP 官方 Anycast Endpoint 轮换池（含多端口绕过机房 UDP 2408 封锁）
 readonly -a WARP_ENDPOINTS_V4=(
     "162.159.192.1:2408"
-    "162.159.193.1:2408"
-    "162.159.195.1:2408"
-    "162.159.192.2:2408"
+    "162.159.193.1:500"
+    "162.159.195.1:4500"
+    "188.114.96.1:2408"
+    "188.114.97.1:854"
+    "188.114.98.1:1701"
+    "162.159.192.2:894"
     "162.159.193.2:2408"
-    "162.159.195.2:2408"
 )
 readonly -a WARP_ENDPOINTS_V6=(
     "[2606:4700:d0::a29f:c001]:2408"
-    "[2606:4700:d0::a29f:c101]:2408"
-    "[2606:4700:d0::a29f:c301]:2408"
+    "[2606:4700:d0::a29f:c101]:500"
+    "[2606:4700:d0::a29f:c301]:4500"
+    "[2606:4700:d0::a29f:c002]:854"
 )
 
 # Fallback 版本（防止 GitHub API 限流时无法获取 latest）
@@ -343,7 +346,7 @@ build_wireproxy_config() {
 [Interface]
 PrivateKey = ${WG_PRIV_KEY}
 Address = ${addr_line}
-DNS = 1.1.1.1, 2606:4700:4700::1111
+DNS = 1.1.1.1
 MTU = 1280
 
 [Peer]
@@ -356,6 +359,11 @@ KeepAlive = 25
 BindAddress = 127.0.0.1:${SOCKS_PORT}
 EOF
     chmod 600 "${WIREPROXY_CONF}"
+
+    if [[ -x "${WIREPROXY_BIN}" ]] && ! "${WIREPROXY_BIN}" -n -c "${WIREPROXY_CONF}" >/dev/null 2>&1; then
+        # 兼容部分旧版 wireproxy 不接受逗号分隔 Address，自动回退为仅 IPv4 Address
+        sed -i "s|^Address = .*|Address = ${WG_ADDR_V4}|" "${WIREPROXY_CONF}"
+    fi
 }
 
 install_wireproxy_service() {
@@ -402,14 +410,38 @@ setup_wireproxy_mode() {
     sleep 2
     if systemctl is-active --quiet "${WIREPROXY_SERVICE}"; then
         log_ok "WireProxy 已启动并设为开机自启，监听地址: 127.0.0.1:${SOCKS_PORT}"
-        local trace warp_stat warp_ip
-        trace="$(curl -fsSL --max-time 8 -x "socks5h://127.0.0.1:${SOCKS_PORT}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
-        warp_stat="$(echo "${trace}" | awk -F= '$1=="warp"{print $2}')"
-        warp_ip="$(echo "${trace}" | awk -F= '$1=="ip"{print $2}')"
-        if [[ "${warp_stat}" == "on" || "${warp_stat}" == "plus" ]]; then
-            log_ok "WARP 隧道连通正常！(warp=${warp_stat}, 出口 IP: ${warp_ip})"
+        local trace warp_stat warp_ip connected="false"
+        local try_eps=()
+        if [[ -n "${LOCAL_V4}" || -n "${HOST_V4}" ]]; then
+            try_eps=("${WARP_ENDPOINT}" "${WARP_ENDPOINTS_V4[@]}")
         else
-            log_warn "WireProxy 进程已运行，但首次连通测试暂未返回 warp=on，请稍后使用检测菜单验证。"
+            try_eps=("${WARP_ENDPOINT}" "${WARP_ENDPOINTS_V6[@]}")
+        fi
+
+        local ep_idx=0 ep
+        for ep in "${try_eps[@]}"; do
+            if (( ep_idx > 0 )); then
+                log_warn "当前 Endpoint 暂未连通，正在自动尝试备用 Endpoint: ${ep} ..."
+                build_wireproxy_config "${ep}" || continue
+                systemctl restart "${WIREPROXY_SERVICE}"
+                sleep 2
+            fi
+            trace="$(curl -fsSL --max-time 6 -x "socks5h://127.0.0.1:${SOCKS_PORT}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+            warp_stat="$(echo "${trace}" | awk -F= '$1=="warp"{print $2}')"
+            warp_ip="$(echo "${trace}" | awk -F= '$1=="ip"{print $2}')"
+            if [[ "${warp_stat}" == "on" || "${warp_stat}" == "plus" ]]; then
+                connected="true"
+                save_settings
+                log_ok "WARP 隧道连通正常！(Endpoint: ${WARP_ENDPOINT}, warp=${warp_stat}, 出口 IP: ${warp_ip})"
+                break
+            fi
+            ep_idx=$((ep_idx + 1))
+            (( ep_idx >= 5 )) && break
+        done
+
+        if [[ "${connected}" != "true" ]]; then
+            log_warn "WireProxy 进程已运行，但多个 Endpoint 均未握手成功（可能机房屏蔽了 WARP UDP 端口或需稍后重试）。"
+            log_warn "请查看详细日志: journalctl -u ${WIREPROXY_SERVICE} -n 25 --no-pager"
         fi
         generate_xboard_configs >/dev/null 2>&1
         echo -e "${GREEN}已同步导出 xboard-node 分流配置到:${NC} ${XBOARD_EXPORT_DIR}"
@@ -639,15 +671,16 @@ EOF
 ]
 EOF
 
-    # 3. Sing-box 内核：Custom Outbounds (WireProxy Socks5)
+    # 3. Sing-box 内核 (xboard-node 标准 protocol+settings 格式)：Custom Outbounds
     cat > "${XBOARD_EXPORT_DIR}/singbox-custom-outbounds.json" <<EOF
 [
   {
-    "type": "socks",
     "tag": "warp-socks5",
-    "server": "127.0.0.1",
-    "server_port": ${SOCKS_PORT},
-    "version": "5"
+    "protocol": "socks",
+    "settings": {
+      "server": "127.0.0.1",
+      "server_port": ${SOCKS_PORT}
+    }
   }
 ]
 EOF
@@ -715,22 +748,24 @@ EOF
 }
 EOF
 
-    # 6. 双通道分离 [Sing-box]: 流媒体走本地 WARP + AI 走异地接收端
+    # 6. 双通道分离 [Sing-box (xboard-node 标准 protocol+settings 格式)]: 流媒体走本地 WARP + AI 走异地接收端
     cat > "${XBOARD_EXPORT_DIR}/dual-singbox-custom-outbounds.json" <<EOF
 [
   {
-    "type": "socks",
     "tag": "warp-socks5",
-    "server": "127.0.0.1",
-    "server_port": ${SOCKS_PORT},
-    "version": "5"
+    "protocol": "socks",
+    "settings": {
+      "server": "127.0.0.1",
+      "server_port": ${SOCKS_PORT}
+    }
   },
   {
-    "type": "socks",
     "tag": "ai-remote",
-    "server": "127.0.0.1",
-    "server_port": ${AI_FWD_PORT},
-    "version": "5"
+    "protocol": "socks",
+    "settings": {
+      "server": "127.0.0.1",
+      "server_port": ${AI_FWD_PORT}
+    }
   }
 ]
 EOF
@@ -1090,12 +1125,12 @@ run_unlock_check_target() {
         echo -e "  Gemini   : ${RED}连接超时或失败${NC}"
     fi
 
-    # 5. Netflix 检测 (非自制剧 81280792 + 自制剧 80018499)
+    # 5. Netflix 检测 (非自制剧 81280792 + 自制剧 80018499，加 -L 跟随地区 301 重定向)
     local nf_full nf_orig
-    nf_full="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
+    nf_full="$(curl -sL -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
         -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
         "https://www.netflix.com/title/81280792" 2>/dev/null || echo "000")"
-    nf_orig="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
+    nf_orig="$(curl -sL -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
         -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
         "https://www.netflix.com/title/80018499" 2>/dev/null || echo "000")"
     if [[ "${nf_full}" == "200" ]]; then
@@ -1329,14 +1364,14 @@ check_single_target() {
             ;;
         netflix_orig)
             local nf_orig
-            nf_orig="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
+            nf_orig="$(curl -sL -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
                 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
                 "https://www.netflix.com/title/80018499" 2>/dev/null || echo "000")"
             [[ "${nf_orig}" == "200" ]]
             ;;
         netflix_full)
             local nf_full
-            nf_full="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
+            nf_full="$(curl -sL -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
                 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
                 "https://www.netflix.com/title/81280792" 2>/dev/null || echo "000")"
             [[ "${nf_full}" == "200" ]]
