@@ -15,7 +15,7 @@
 set -uo pipefail
 
 # -------------------------- 常量与路径定义 ------------------------------------
-readonly SCRIPT_VERSION="2.0.1"
+readonly SCRIPT_VERSION="2.0.3"
 readonly WORK_DIR="/etc/warp-unlock"
 readonly SETTINGS_FILE="${WORK_DIR}/settings.env"
 readonly WGCF_BIN="/usr/local/bin/wgcf"
@@ -219,8 +219,9 @@ detect_host_network() {
 
     HOST_V4="$(curl -4 -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || true)"
     HOST_V6="$(curl -6 -fsSL --max-time 5 https://api6.ipify.org 2>/dev/null || true)"
-    LOCAL_V4="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
-    LOCAL_V6="$(ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
+    LOCAL_V4="$(ip -4 route get 1.1.1.1 2>/dev/null | grep -v " dev ${WG_IFACE} " | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
+    LOCAL_V6="$(ip -6 route get 2606:4700:4700::1111 2>/dev/null | grep -v " dev ${WG_IFACE} " | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
+    [[ "${LOCAL_V4}" == "172.16.0.2" ]] && LOCAL_V4=""
 
     if [[ -n "${HOST_V4}" ]]; then
         WARP_ENDPOINT="162.159.192.1:2408"
@@ -400,6 +401,13 @@ setup_wireproxy_mode() {
         SOCKS_PORT="${input_port}"
     fi
 
+    # 防止与 WireGuard 网卡模式共用同 WARP 账号互踢及路由死循环
+    if systemctl is-active --quiet "${WG_SERVICE}" 2>/dev/null; then
+        log_warn "检测到 WireGuard 网卡模式正在运行，为避免与 WireProxy 共用账号互踢，将先停止网卡模式..."
+        systemctl stop "${WG_SERVICE}" 2>/dev/null || true
+        systemctl disable "${WG_SERVICE}" 2>/dev/null || true
+    fi
+
     install_base_deps
     install_wireproxy || return 1
     ensure_wgcf_profile false || return 1
@@ -510,13 +518,15 @@ build_wireguard_nic_config() {
             ;;
         ipv4)
             allowed_ips="0.0.0.0/0"
+            post_up="PostUp = sysctl -w net.ipv4.conf.all.rp_filter=2 net.ipv4.conf.default.rp_filter=2 >/dev/null 2>&1 || true"
             if [[ -n "${LOCAL_V4}" ]]; then
-                post_up="PostUp = ip -4 rule add from ${LOCAL_V4} lookup main"
+                post_up+=$'\n'"PostUp = ip -4 rule add from ${LOCAL_V4} lookup main"
                 post_down="PostDown = ip -4 rule delete from ${LOCAL_V4} lookup main"
             fi
             ;;
         dual)
             allowed_ips="0.0.0.0/0, ::/0"
+            post_up="PostUp = sysctl -w net.ipv4.conf.all.rp_filter=2 net.ipv4.conf.default.rp_filter=2 >/dev/null 2>&1 || true"$'\n'
             if [[ -n "${LOCAL_V4}" ]]; then
                 post_up+="PostUp = ip -4 rule add from ${LOCAL_V4} lookup main"$'\n'
                 post_down+="PostDown = ip -4 rule delete from ${LOCAL_V4} lookup main"$'\n'
@@ -581,6 +591,13 @@ setup_wireguard_mode() {
     install_wireguard_tools || return 1
     check_wireguard_kernel || return 1
     ensure_wgcf_profile false || return 1
+
+    # 防止与 WireProxy 共用同 WARP 账号互踢及路由环路
+    if systemctl is-active --quiet "${WIREPROXY_SERVICE}" 2>/dev/null; then
+        log_warn "检测到 WireProxy 模式正在运行，为避免与 WireGuard 网卡共用账号互踢，将先停止 WireProxy..."
+        systemctl stop "${WIREPROXY_SERVICE}" 2>/dev/null || true
+        systemctl disable "${WIREPROXY_SERVICE}" 2>/dev/null || true
+    fi
 
     # 如果网卡已运行，先停止避免规则残留
     if systemctl is-active --quiet "${WG_SERVICE}" 2>/dev/null; then
@@ -1220,21 +1237,55 @@ show_quick_warp_trace() {
     fi
 }
 
+uninstall_wireproxy_mode() {
+    if [[ ! -f "${WIREPROXY_UNIT}" && ! -f "${WIREPROXY_CONF}" ]]; then
+        log_warn "当前未安装 WireProxy 模式。"
+        return 0
+    fi
+    if systemctl list-unit-files | grep -q "^${WIREPROXY_SERVICE}.service"; then
+        systemctl stop "${WIREPROXY_SERVICE}" 2>/dev/null || true
+        systemctl disable "${WIREPROXY_SERVICE}" 2>/dev/null || true
+    fi
+    rm -f "${WIREPROXY_UNIT}" "${WIREPROXY_CONF}"
+    systemctl daemon-reload
+    log_ok "已单独卸载 [1] WireProxy 本地 Socks5 模式（保留 WARP 账号、WireGuard 网卡及 AI 异地分流）。"
+}
+
+uninstall_wireguard_mode() {
+    if [[ ! -f "${WG_CONF}" ]]; then
+        log_warn "当前未安装 WireGuard 网卡模式。"
+        return 0
+    fi
+    systemctl stop "${WG_SERVICE}" 2>/dev/null || true
+    systemctl disable "${WG_SERVICE}" 2>/dev/null || true
+    rm -f "${WG_CONF}"
+    WG_MODE=""
+    save_settings
+    systemctl daemon-reload
+    log_ok "已单独卸载 [2] WireGuard 网卡模式（保留 WARP 账号、WireProxy 及 AI 异地分流）。"
+}
+
 service_manage_menu() {
     echo ""
-    echo -e "${BOLD}=== systemd 服务与状态管理 ===${NC}"
+    echo -e "${BOLD}=== systemd 服务与状态管理（含单独删除模式 1 / 2）===${NC}"
     echo "  1) 启动 / 重启 WireProxy 服务"
     echo "  2) 停止 WireProxy 服务"
     echo "  3) 查看 WireProxy 状态与最近日志"
     echo "  4) 启动 / 重启 WireGuard 网卡 (${WG_IFACE})"
     echo "  5) 停止 WireGuard 网卡 (${WG_IFACE})"
     echo "  6) 查看 WireGuard 状态与接口信息"
+    echo "  7) 单独删除 [1] WireProxy 本地 Socks5 模式（不影响其他组件）"
+    echo "  8) 单独删除 [2] WireGuard 网卡模式（不影响其他组件）"
     echo "  0) 返回"
-    read -rp "请选择 [0-6]: " s_choice
+    read -rp "请选择 [0-8]: " s_choice
 
     case "${s_choice}" in
         1)
             [[ -f "${WIREPROXY_UNIT}" ]] || { log_err "尚未安装 WireProxy 服务"; return 1; }
+            if systemctl is-active --quiet "${WG_SERVICE}" 2>/dev/null; then
+                log_warn "检测到 WireGuard 网卡正在运行，将先停止以避免同账号冲突..."
+                systemctl stop "${WG_SERVICE}" 2>/dev/null || true
+            fi
             systemctl restart "${WIREPROXY_SERVICE}" && log_ok "WireProxy 已重启"
             ;;
         2)
@@ -1247,6 +1298,10 @@ service_manage_menu() {
             ;;
         4)
             [[ -f "${WG_CONF}" ]] || { log_err "尚未安装 WireGuard 网卡配置"; return 1; }
+            if systemctl is-active --quiet "${WIREPROXY_SERVICE}" 2>/dev/null; then
+                log_warn "检测到 WireProxy 正在运行，将先停止以避免同账号冲突..."
+                systemctl stop "${WIREPROXY_SERVICE}" 2>/dev/null || true
+            fi
             systemctl restart "${WG_SERVICE}" && log_ok "WireGuard (${WG_IFACE}) 已重启"
             ;;
         5)
@@ -1256,6 +1311,14 @@ service_manage_menu() {
             systemctl status "${WG_SERVICE}" --no-pager || true
             echo ""
             wg show "${WG_IFACE}" 2>/dev/null || true
+            ;;
+        7)
+            read -rp "确认单独删除 [1] WireProxy 模式？[y/N]: " yn
+            [[ "${yn,,}" == "y" ]] && uninstall_wireproxy_mode
+            ;;
+        8)
+            read -rp "确认单独删除 [2] WireGuard 网卡模式？[y/N]: " yn
+            [[ "${yn,,}" == "y" ]] && uninstall_wireguard_mode
             ;;
         0) return 0 ;;
         *) log_err "无效选择" ;;
@@ -2691,7 +2754,7 @@ main_menu() {
         echo "  2. 安装 / 重装 WireGuard 网卡模式（仅 IPv6 / 仅 IPv4 / 双栈）"
         echo "  3. 查看 / 导出 xboard-node 分流配置（双通道分离 / Sing-box / Xray / YAML）"
         echo "  4. 检测流媒体 & AI 解锁状态（ChatGPT / Sora / Claude / Gemini / Netflix / Disney+）"
-        echo "  5. systemd 服务与状态管理（启停 / 重启 / 日志）"
+        echo "  5. systemd 服务与状态管理（启停 / 重启 / 日志 / 单独删除模式 1 或 2）"
         echo "  6. 刷新 WARP 连接 / 重新注册账号 / 绑定 WARP+ Key"
         echo "  7. 自动巡检 & 掉解锁自动换 IP（无人值守定时守护）"
         echo ""
