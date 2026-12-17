@@ -15,7 +15,7 @@
 set -uo pipefail
 
 # -------------------------- 常量与路径定义 ------------------------------------
-readonly SCRIPT_VERSION="2.0.3"
+readonly SCRIPT_VERSION="2.1.0"
 readonly WORK_DIR="/etc/warp-unlock"
 readonly SETTINGS_FILE="${WORK_DIR}/settings.env"
 readonly WGCF_BIN="/usr/local/bin/wgcf"
@@ -88,7 +88,7 @@ WG_MODE=""
 WARP_ENDPOINT=""
 HAS_WARP_PLUS="false"
 WATCHDOG_INTERVAL="30m"
-WATCHDOG_TARGETS="chatgpt,netflix_orig"
+WATCHDOG_TARGETS="youtube,chatgpt,gemini,netflix_full"
 WATCHDOG_MAX_RETRIES="5"
 WATCHDOG_COOLDOWN="8"
 ENDPOINT_INDEX="0"
@@ -817,6 +817,11 @@ EOF
   },
   {
     "domain_suffix": [
+      "youtube.com",
+      "youtu.be",
+      "googlevideo.com",
+      "ytimg.com",
+      "ggpht.com",
       "netflix.com",
       "netflix.net",
       "nflxvideo.net",
@@ -903,6 +908,11 @@ EOF
     "type": "field",
     "outboundTag": "warp-socks5",
     "domain": [
+      "domain:youtube.com",
+      "domain:youtu.be",
+      "domain:googlevideo.com",
+      "domain:ytimg.com",
+      "domain:ggpht.com",
       "domain:netflix.com",
       "domain:netflix.net",
       "domain:nflxvideo.net",
@@ -973,6 +983,11 @@ kernel_config:
       - type: "field"
         outboundTag: "warp-socks5"
         domain:
+          - "domain:youtube.com"
+          - "domain:youtu.be"
+          - "domain:googlevideo.com"
+          - "domain:ytimg.com"
+          - "domain:ggpht.com"
           - "domain:netflix.com"
           - "domain:netflix.net"
           - "domain:nflxvideo.net"
@@ -1062,6 +1077,233 @@ show_xboard_config_menu() {
 }
 
 # -------------------------- 流媒体与 AI 解锁检测 ------------------------------
+readonly CHROME_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+# 1) YouTube 不送中检测（返回 0=通过 / 1=失败，输出详情到 PROBE_MSG）
+probe_youtube() {
+    local extra_args=("$@")
+    local yt_body yt_gl
+    yt_body="$(curl -sL --max-time 10 "${extra_args[@]}" \
+        -H "Accept-Language: en-US,en;q=0.9" \
+        -A "${CHROME_UA}" \
+        "https://www.youtube.com/premium" 2>/dev/null || true)"
+
+    if [[ -z "${yt_body}" ]]; then
+        PROBE_MSG="${RED}连接超时或失败${NC}"
+        return 1
+    fi
+
+    yt_gl="$(echo "${yt_body}" | grep -Eo '"INNERTUBE_CONTEXT_GL":"[A-Z]{2}"' | head -n1 | cut -d'"' -f4 || true)"
+
+    if echo "${yt_body}" | grep -qi "www\.google\.cn" || [[ "${yt_gl}" == "CN" ]]; then
+        PROBE_MSG="${RED}未通过（已送中: CN）${NC}"
+        return 1
+    fi
+
+    if echo "${yt_body}" | grep -qiE "YouTube Premium is not available in your country|Not available in your country"; then
+        PROBE_MSG="${RED}未通过（地区受限/疑似送中: ${yt_gl:-不可用}）${NC}"
+        return 1
+    fi
+
+    if [[ -n "${yt_gl}" ]]; then
+        PROBE_MSG="${GREEN}通过（未送中，归属地区: ${yt_gl}）${NC}"
+        return 0
+    fi
+
+    if echo "${yt_body}" | grep -qiE "ytcfg\.set|YouTube Premium"; then
+        PROBE_MSG="${GREEN}通过（未送中，页面正常）${NC}"
+        return 0
+    fi
+
+    PROBE_MSG="${RED}未通过（页面异常，无法确认地区）${NC}"
+    return 1
+}
+
+# 2) ChatGPT / GPT 正常访问检测（API 地区 + Web 端穿透 Cloudflare 校验）
+probe_chatgpt() {
+    local extra_args=("$@")
+    local oai_api trace_out loc web_resp web_code web_body
+    oai_api="$(curl -s --max-time 10 "${extra_args[@]}" "https://api.openai.com/v1/models" 2>/dev/null || true)"
+    trace_out="$(curl -s --max-time 8 "${extra_args[@]}" -A "${CHROME_UA}" "https://chatgpt.com/cdn-cgi/trace" 2>/dev/null || true)"
+    loc="$(echo "${trace_out}" | awk -F= '$1=="loc"{print $2}')"
+
+    if echo "${oai_api}" | grep -qi "unsupported_country_region_territory"; then
+        PROBE_MSG="${RED}未通过（地区不支持: ${loc:-未知}）${NC}"
+        return 1
+    fi
+
+    if [[ -n "${loc}" && "${loc}" =~ ^(CN|HK|MO|RU|BY|KP|IR)$ ]]; then
+        PROBE_MSG="${RED}未通过（地区不支持: ${loc}）${NC}"
+        return 1
+    fi
+
+    if ! echo "${oai_api}" | grep -qiE "invalid_request_error|missing_bearer|You didn't provide an API key"; then
+        PROBE_MSG="${RED}未通过（OpenAI 接口不可达或被拦截）${NC}"
+        return 1
+    fi
+
+    # 检查 Web 端是否被 Cloudflare 拦截或拒绝访问
+    web_resp="$(curl -sL --max-time 10 "${extra_args[@]}" \
+        -H "Accept-Language: en-US,en;q=0.9" \
+        -A "${CHROME_UA}" \
+        -w "\n__HTTP_CODE__:%{http_code}" \
+        "https://chatgpt.com/backend-api/models" 2>/dev/null || true)"
+    web_code="$(echo "${web_resp}" | awk -F: '/^__HTTP_CODE__:/{print $2}' | tail -n1)"
+    web_body="$(echo "${web_resp}" | sed '/^__HTTP_CODE__:/d')"
+
+    if echo "${web_body}" | grep -qiE "unsupported_country|Access denied|unable to access"; then
+        PROBE_MSG="${RED}未通过（Web 端拒绝访问: ${loc:-未知}）${NC}"
+        return 1
+    fi
+
+    # 如果收到 OpenAI 应用层 JSON (如 {"detail":...}) 或 200/401，说明已穿透 Cloudflare 正常可达
+    if [[ "${web_code}" == "200" || "${web_code}" == "401" ]] || echo "${web_body}" | grep -qi '"detail"'; then
+        PROBE_MSG="${GREEN}通过（正常访问，地区: ${loc:-OK}，Web + API 可达）${NC}"
+        return 0
+    fi
+
+    # 兜底检测 chatgpt.com 首页（排除 CF 拦截页）
+    local home_resp home_code home_body
+    home_resp="$(curl -sL --max-time 10 "${extra_args[@]}" \
+        -H "Accept-Language: en-US,en;q=0.9" \
+        -A "${CHROME_UA}" \
+        -w "\n__HTTP_CODE__:%{http_code}" \
+        "https://chatgpt.com/" 2>/dev/null || true)"
+    home_code="$(echo "${home_resp}" | awk -F: '/^__HTTP_CODE__:/{print $2}' | tail -n1)"
+    home_body="$(echo "${home_resp}" | sed '/^__HTTP_CODE__:/d')"
+
+    if [[ "${home_code}" == "200" ]] && ! echo "${home_body}" | grep -qiE "Just a moment|cf-browser-verification|Access denied"; then
+        PROBE_MSG="${GREEN}通过（正常访问，地区: ${loc:-OK}）${NC}"
+        return 0
+    fi
+
+    PROBE_MSG="${YELLOW}未通过（API 可达但 Web 端触发盾/403，地区: ${loc:-未知}，HTTP ${web_code:-000}）${NC}"
+    return 1
+}
+
+# 3) Google Gemini 网页版正常访问检测（gemini.google.com/app + Google 地区校验）
+probe_gemini_web() {
+    local extra_args=("$@")
+    local gem_resp gem_meta gem_code gem_url gem_body api_body cf_loc
+    cf_loc="$(curl -s --max-time 6 "${extra_args[@]}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | awk -F= '$1=="loc"{print $2}' || true)"
+
+    gem_resp="$(curl -sL --max-time 10 "${extra_args[@]}" \
+        -H "Accept-Language: en-US,en;q=0.9" \
+        -A "${CHROME_UA}" \
+        -w "\n__META__:%{http_code} %{url_effective}" \
+        "https://gemini.google.com/app" 2>/dev/null || true)"
+
+    if [[ -z "${gem_resp}" ]]; then
+        PROBE_MSG="${RED}连接超时或失败${NC}"
+        return 1
+    fi
+
+    gem_meta="$(echo "${gem_resp}" | grep '^__META__:' | tail -n1 | sed 's/^__META__://')"
+    gem_code="$(echo "${gem_meta}" | awk '{print $1}')"
+    gem_url="$(echo "${gem_meta}" | awk '{print $2}')"
+    gem_body="$(echo "${gem_resp}" | sed '/^__META__:/d')"
+
+    # 明确判定为地区不支持的情况
+    if echo "${gem_url}" | grep -qiE "gemini\.google\.com/faq|support\.google\.com|sorry/index" \
+        || echo "${gem_body}" | grep -qiE "not available in your country|isn't currently supported|45631641,null,false|unusual traffic"; then
+        PROBE_MSG="${RED}未通过（网页版地区受限或触发验证）${NC}"
+        return 1
+    fi
+
+    # 结合 Google Generative Language 接口做 IP 地理围栏复核
+    api_body="$(curl -s --max-time 8 "${extra_args[@]}" "https://generativelanguage.googleapis.com/v1beta/models" 2>/dev/null || true)"
+    if echo "${api_body}" | grep -qi "User location is not supported"; then
+        PROBE_MSG="${RED}未通过（Google 判定当前 IP 地区不支持: ${cf_loc:-未知}）${NC}"
+        return 1
+    fi
+
+    if [[ -n "${cf_loc}" && "${cf_loc}" =~ ^(CN|HK|MO|RU|BY)$ ]]; then
+        PROBE_MSG="${RED}未通过（出口地区不支持 Gemini: ${cf_loc}）${NC}"
+        return 1
+    fi
+
+    # 网页版明确解锁特征（旧标记或 200 正常落盘且 Google 地区接口放行）
+    if echo "${gem_body}" | grep -q "45631641,null,true"; then
+        PROBE_MSG="${GREEN}通过（网页版已解锁，地区: ${cf_loc:-OK}）${NC}"
+        return 0
+    fi
+
+    if [[ "${gem_code}" == "200" ]] \
+        && echo "${gem_url}" | grep -qiE "gemini\.google\.com|accounts\.google\.com" \
+        && echo "${api_body}" | grep -qiE "API key|unregistered callers|PERMISSION_DENIED|INVALID_ARGUMENT"; then
+        PROBE_MSG="${GREEN}通过（网页版可正常访问，地区: ${cf_loc:-OK}）${NC}"
+        return 0
+    fi
+
+    PROBE_MSG="${RED}未通过（网页版状态异常 HTTP ${gem_code:-000}）${NC}"
+    return 1
+}
+
+# 4) Netflix 非自制剧支持检测（双非自制剧片源 81280792 & 70143836 + 自制剧 80018499，跟随跳转并提取片库地区）
+probe_netflix() {
+    local require_full="${1:-true}"
+    shift
+    local extra_args=("$@")
+
+    local r1 r2 r_orig c1 u1 c2 u2 c_orig region
+    r1="$(curl -sL -o /dev/null -w '%{http_code} %{url_effective}' --max-time 10 "${extra_args[@]}" \
+        -H "Accept-Language: en-US,en;q=0.9" \
+        -A "${CHROME_UA}" \
+        "https://www.netflix.com/title/81280792" 2>/dev/null || echo "000 ")"
+    c1="$(echo "${r1}" | awk '{print $1}')"
+    u1="$(echo "${r1}" | awk '{print $2}')"
+
+    c2="000"
+    u2=""
+    if [[ "${c1}" != "200" ]]; then
+        r2="$(curl -sL -o /dev/null -w '%{http_code} %{url_effective}' --max-time 10 "${extra_args[@]}" \
+            -H "Accept-Language: en-US,en;q=0.9" \
+            -A "${CHROME_UA}" \
+            "https://www.netflix.com/title/70143836" 2>/dev/null || echo "000 ")"
+        c2="$(echo "${r2}" | awk '{print $1}')"
+        u2="$(echo "${r2}" | awk '{print $2}')"
+    fi
+
+    extract_nf_region() {
+        local url="$1"
+        local code
+        code="$(echo "${url}" | sed -nE 's#https?://www\.netflix\.com/([a-zA-Z]{2})(-[a-zA-Z]{2})?/title/.*#\1#p' | tr '[:lower:]' '[:upper:]')"
+        echo "${code:-US}"
+    }
+
+    if [[ "${c1}" == "200" ]]; then
+        region="$(extract_nf_region "${u1}")"
+        PROBE_MSG="${GREEN}通过（完整解锁非自制剧，片库地区: ${region}）${NC}"
+        return 0
+    elif [[ "${c2}" == "200" ]]; then
+        region="$(extract_nf_region "${u2}")"
+        PROBE_MSG="${GREEN}通过（完整解锁非自制剧，片库地区: ${region}）${NC}"
+        return 0
+    fi
+
+    r_orig="$(curl -sL -o /dev/null -w '%{http_code} %{url_effective}' --max-time 10 "${extra_args[@]}" \
+        -H "Accept-Language: en-US,en;q=0.9" \
+        -A "${CHROME_UA}" \
+        "https://www.netflix.com/title/80018499" 2>/dev/null || echo "000 ")"
+    c_orig="$(echo "${r_orig}" | awk '{print $1}')"
+
+    if [[ "${c_orig}" == "200" ]]; then
+        if [[ "${require_full}" == "true" ]]; then
+            PROBE_MSG="${YELLOW}未通过（仅解锁自制剧，不支持非自制剧）${NC}"
+            return 1
+        else
+            PROBE_MSG="${YELLOW}仅解锁自制剧 (Originals Only)${NC}"
+            return 0
+        fi
+    elif [[ "${c1}" == "403" || "${c2}" == "403" || "${c_orig}" == "403" ]]; then
+        PROBE_MSG="${RED}未通过（IP 被 Netflix 封锁 / 403）${NC}"
+        return 1
+    else
+        PROBE_MSG="${RED}未通过（访问异常 Full:${c1}/${c2} Orig:${c_orig}）${NC}"
+        return 1
+    fi
+}
+
 run_unlock_check_target() {
     local label="$1"
     shift
@@ -1082,40 +1324,43 @@ run_unlock_check_target() {
     loc="$(echo "${trace}" | awk -F= '$1=="loc"{print $2}')"
     echo -e "  出口信息 : IP=${CYAN}${ip_addr}${NC}  地区=${CYAN}${loc}${NC}  WARP=${GREEN}${warp_st}${NC}"
 
-    # 2. ChatGPT / OpenAI / Sora 检测
-    local oai_web oai_api sora_code
-    oai_web="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
-        -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
-        "https://chatgpt.com/cdn-cgi/trace" 2>/dev/null || echo "000")"
-    oai_api="$(curl -s --max-time 8 "${extra_args[@]}" "https://api.openai.com/v1/models" 2>/dev/null || true)"
-    if echo "${oai_api}" | grep -qi "unsupported_country_region_territory"; then
-        echo -e "  ChatGPT  : ${RED}未解锁（地区不支持: ${loc}）${NC}"
-    elif echo "${oai_api}" | grep -qiE "invalid_request_error|missing_bearer|You didn't provide an API key"; then
-        if [[ "${oai_web}" == "200" ]]; then
-            echo -e "  ChatGPT  : ${GREEN}已解锁 (${loc} / API + Web 可达)${NC}"
-        else
-            echo -e "  ChatGPT  : ${YELLOW}API 可用，Web 端可能触发人机验证 (HTTP ${oai_web})${NC}"
-        fi
-    else
-        echo -e "  ChatGPT  : ${YELLOW}状态未知或被风控拦截 (Web HTTP ${oai_web})${NC}"
-    fi
+    local ok_yt=0 ok_gpt=0 ok_gem=0 ok_nf=0
 
+    # 2. YouTube 送中检测
+    PROBE_MSG=""
+    if probe_youtube "${extra_args[@]}"; then ok_yt=1; fi
+    echo -e "  YouTube  : ${PROBE_MSG}"
+
+    # 3. ChatGPT / GPT 正常访问检测
+    PROBE_MSG=""
+    if probe_chatgpt "${extra_args[@]}"; then ok_gpt=1; fi
+    echo -e "  ChatGPT  : ${PROBE_MSG}"
+
+    # 4. Google Gemini 网页版检测
+    PROBE_MSG=""
+    if probe_gemini_web "${extra_args[@]}"; then ok_gem=1; fi
+    echo -e "  Gemini   : ${PROBE_MSG}"
+
+    # 5. Netflix 非自制剧检测
+    PROBE_MSG=""
+    if probe_netflix true "${extra_args[@]}"; then ok_nf=1; fi
+    echo -e "  Netflix  : ${PROBE_MSG}"
+
+    # 6. 附加参考项：Sora / Claude / Disney+
+    local sora_code
     sora_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
-        -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
-        "https://sora.com" 2>/dev/null || echo "000")"
-    if echo "${oai_api}" | grep -qi "unsupported_country_region_territory"; then
-        echo -e "  Sora     : ${RED}未解锁（地区不支持: ${loc}）${NC}"
+        -A "${CHROME_UA}" "https://sora.com" 2>/dev/null || echo "000")"
+    if [[ "${ok_gpt}" -eq 0 ]]; then
+        echo -e "  Sora     : ${RED}未解锁或受限 (HTTP ${sora_code})${NC}"
     elif [[ "${sora_code}" == "200" || "${sora_code}" == "301" || "${sora_code}" == "302" || "${sora_code}" == "307" ]]; then
         echo -e "  Sora     : ${GREEN}可达 (${loc} / HTTP ${sora_code})${NC}"
     else
-        echo -e "  Sora     : ${YELLOW}可能受限或触发盾 (HTTP ${sora_code})${NC}"
+        echo -e "  Sora     : ${YELLOW}可能触发盾 (HTTP ${sora_code})${NC}"
     fi
 
-    # 3. Claude (Anthropic) 检测
     local claude_code claude_hdr
     claude_hdr="$(curl -sI --max-time 8 "${extra_args[@]}" \
-        -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
-        "https://claude.ai/login" 2>/dev/null || true)"
+        -A "${CHROME_UA}" "https://claude.ai/login" 2>/dev/null || true)"
     claude_code="$(echo "${claude_hdr}" | awk 'NR==1{print $2}')"
     if echo "${claude_hdr}" | grep -qi "unavailable"; then
         echo -e "  Claude   : ${RED}未解锁（地区不支持）${NC}"
@@ -1127,44 +1372,9 @@ run_unlock_check_target() {
         echo -e "  Claude   : ${RED}访问异常 (HTTP ${claude_code:-000})${NC}"
     fi
 
-    # 4. Google Gemini 检测
-    local gem_body
-    gem_body="$(curl -sL --max-time 8 "${extra_args[@]}" \
-        -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
-        "https://gemini.google.com" 2>/dev/null || true)"
-    if echo "${gem_body}" | grep -q "45631641,null,true"; then
-        echo -e "  Gemini   : ${GREEN}已解锁${NC}"
-    elif echo "${gem_body}" | grep -qi "gemini.google.com/faq\|not available in your country"; then
-        echo -e "  Gemini   : ${RED}未解锁（地区受限）${NC}"
-    elif [[ -n "${gem_body}" ]]; then
-        echo -e "  Gemini   : ${YELLOW}页面可达（未命中明确地区标记，建议浏览器实测）${NC}"
-    else
-        echo -e "  Gemini   : ${RED}连接超时或失败${NC}"
-    fi
-
-    # 5. Netflix 检测 (非自制剧 81280792 + 自制剧 80018499，加 -L 跟随地区 301 重定向)
-    local nf_full nf_orig
-    nf_full="$(curl -sL -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
-        -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
-        "https://www.netflix.com/title/81280792" 2>/dev/null || echo "000")"
-    nf_orig="$(curl -sL -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
-        -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
-        "https://www.netflix.com/title/80018499" 2>/dev/null || echo "000")"
-    if [[ "${nf_full}" == "200" ]]; then
-        echo -e "  Netflix  : ${GREEN}完整解锁（非自制剧 + 自制剧）${NC}"
-    elif [[ "${nf_orig}" == "200" ]]; then
-        echo -e "  Netflix  : ${YELLOW}仅解锁自制剧 (Originals Only)${NC}"
-    elif [[ "${nf_full}" == "403" || "${nf_orig}" == "403" ]]; then
-        echo -e "  Netflix  : ${RED}未解锁（IP 被封锁 / 403）${NC}"
-    else
-        echo -e "  Netflix  : ${RED}未解锁或异常 (Full:${nf_full} / Orig:${nf_orig})${NC}"
-    fi
-
-    # 6. Disney+ 检测
     local dp_code dp_loc
     dp_loc="$(curl -sI --max-time 8 "${extra_args[@]}" \
-        -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
-        "https://www.disneyplus.com/" 2>/dev/null || true)"
+        -A "${CHROME_UA}" "https://www.disneyplus.com/" 2>/dev/null || true)"
     dp_code="$(echo "${dp_loc}" | awk 'NR==1{print $2}')"
     if echo "${dp_loc}" | grep -qi "unavailable"; then
         echo -e "  Disney+  : ${RED}未解锁（地区不可用）${NC}"
@@ -1173,6 +1383,14 @@ run_unlock_check_target() {
     else
         echo -e "  Disney+  : ${RED}未解锁或受限 (HTTP ${dp_code:-000})${NC}"
     fi
+
+    # 7. 核心 4 项达标汇总
+    local s_yt s_gpt s_gem s_nf
+    (( ok_yt  == 1 )) && s_yt="${GREEN}YouTube不送中✓${NC}" || s_yt="${RED}YouTube不送中✗${NC}"
+    (( ok_gpt == 1 )) && s_gpt="${GREEN}GPT✓${NC}"         || s_gpt="${RED}GPT✗${NC}"
+    (( ok_gem == 1 )) && s_gem="${GREEN}Gemini网页版✓${NC}" || s_gem="${RED}Gemini网页版✗${NC}"
+    (( ok_nf  == 1 )) && s_nf="${GREEN}Netflix非自制剧✓${NC}" || s_nf="${RED}Netflix非自制剧✗${NC}"
+    echo -e "  ${BOLD}核心汇总${NC} : [${s_yt}] [${s_gpt}] [${s_gem}] [${s_nf}]"
 }
 
 unlock_check_menu() {
@@ -1402,47 +1620,33 @@ check_single_target() {
             warp_st="$(echo "${trace}" | awk -F= '$1=="warp"{print $2}')"
             [[ "${warp_st}" == "on" || "${warp_st}" == "plus" ]]
             ;;
+        youtube)
+            probe_youtube "${extra_args[@]}"
+            ;;
         chatgpt)
-            local oai_api
-            oai_api="$(curl -s --max-time 8 "${extra_args[@]}" "https://api.openai.com/v1/models" 2>/dev/null || true)"
-            if echo "${oai_api}" | grep -qi "unsupported_country_region_territory"; then
-                return 1
-            fi
-            echo "${oai_api}" | grep -qiE "invalid_request_error|missing_bearer|You didn't provide an API key"
+            probe_chatgpt "${extra_args[@]}"
             ;;
         claude)
             local claude_hdr claude_code
             claude_hdr="$(curl -sI --max-time 8 "${extra_args[@]}" \
-                -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+                -A "${CHROME_UA}" \
                 "https://claude.ai/login" 2>/dev/null || true)"
             claude_code="$(echo "${claude_hdr}" | awk 'NR==1{print $2}')"
             ! echo "${claude_hdr}" | grep -qi "unavailable" && [[ "${claude_code}" == "200" || "${claude_code}" == "302" || "${claude_code}" == "307" ]]
             ;;
         gemini)
-            local gem_body
-            gem_body="$(curl -sL --max-time 8 "${extra_args[@]}" \
-                -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
-                "https://gemini.google.com" 2>/dev/null || true)"
-            echo "${gem_body}" | grep -q "45631641,null,true"
+            probe_gemini_web "${extra_args[@]}"
             ;;
         netflix_orig)
-            local nf_orig
-            nf_orig="$(curl -sL -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
-                -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
-                "https://www.netflix.com/title/80018499" 2>/dev/null || echo "000")"
-            [[ "${nf_orig}" == "200" ]]
+            probe_netflix false "${extra_args[@]}"
             ;;
         netflix_full)
-            local nf_full
-            nf_full="$(curl -sL -o /dev/null -w '%{http_code}' --max-time 8 "${extra_args[@]}" \
-                -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
-                "https://www.netflix.com/title/81280792" 2>/dev/null || echo "000")"
-            [[ "${nf_full}" == "200" ]]
+            probe_netflix true "${extra_args[@]}"
             ;;
         disney)
             local dp_loc dp_code
             dp_loc="$(curl -sI --max-time 8 "${extra_args[@]}" \
-                -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+                -A "${CHROME_UA}" \
                 "https://www.disneyplus.com/" 2>/dev/null || true)"
             dp_code="$(echo "${dp_loc}" | awk 'NR==1{print $2}')"
             ! echo "${dp_loc}" | grep -qi "unavailable" && [[ "${dp_code}" == "200" || "${dp_code}" == "301" || "${dp_code}" == "302" || "${dp_code}" == "307" ]]
@@ -1664,17 +1868,17 @@ watchdog_manage_menu() {
         1)
             echo ""
             echo "请选择需要监控的解锁目标（不建议加太多严风控平台以免频繁重启）："
-            echo "  1) 仅监控 ChatGPT（最稳）"
-            echo "  2) ChatGPT + Netflix 自制剧（推荐，默认）"
-            echo "  3) ChatGPT + Netflix 完整解锁（含非自制剧）"
-            echo "  4) ChatGPT + Gemini + Netflix 自制剧"
-            echo "  5) 自定义组合（可选值: chatgpt,gemini,claude,netflix_orig,netflix_full,disney）"
-            read -rp "请选择 [默认 2]: " t_opt
-            case "${t_opt:-2}" in
-                1) WATCHDOG_TARGETS="chatgpt" ;;
-                2) WATCHDOG_TARGETS="chatgpt,netflix_orig" ;;
-                3) WATCHDOG_TARGETS="chatgpt,netflix_full" ;;
-                4) WATCHDOG_TARGETS="chatgpt,gemini,netflix_orig" ;;
+            echo "  1) 核心全项：YouTube不送中 + ChatGPT + Gemini网页版 + Netflix非自制剧（推荐，默认）"
+            echo "  2) 流媒体项：YouTube不送中 + Netflix非自制剧（适合香港节点本机 WARP）"
+            echo "  3) AI 专项：ChatGPT + Gemini网页版（适合 JP/SG/US 异地 AI 接收端）"
+            echo "  4) 宽松模式：YouTube不送中 + ChatGPT + Netflix自制剧"
+            echo "  5) 自定义组合（可选值: youtube,chatgpt,gemini,netflix_full,netflix_orig,claude,disney）"
+            read -rp "请选择 [默认 1]: " t_opt
+            case "${t_opt:-1}" in
+                1) WATCHDOG_TARGETS="youtube,chatgpt,gemini,netflix_full" ;;
+                2) WATCHDOG_TARGETS="youtube,netflix_full" ;;
+                3) WATCHDOG_TARGETS="chatgpt,gemini" ;;
+                4) WATCHDOG_TARGETS="youtube,chatgpt,netflix_orig" ;;
                 5)
                     read -rp "请输入逗号分隔的目标列表 [默认 ${WATCHDOG_TARGETS}]: " custom_t
                     [[ -n "${custom_t}" ]] && WATCHDOG_TARGETS="${custom_t}"
@@ -2753,7 +2957,7 @@ main_menu() {
         echo "  1. 安装 / 重装 WireProxy 本地 Socks5 模式（推荐，配合 xboard-node）"
         echo "  2. 安装 / 重装 WireGuard 网卡模式（仅 IPv6 / 仅 IPv4 / 双栈）"
         echo "  3. 查看 / 导出 xboard-node 分流配置（双通道分离 / Sing-box / Xray / YAML）"
-        echo "  4. 检测流媒体 & AI 解锁状态（ChatGPT / Sora / Claude / Gemini / Netflix / Disney+）"
+        echo "  4. 检测流媒体 & AI 解锁状态（YouTube不送中 / GPT / Gemini网页版 / Netflix非自制剧）"
         echo "  5. systemd 服务与状态管理（启停 / 重启 / 日志 / 单独删除模式 1 或 2）"
         echo "  6. 刷新 WARP 连接 / 重新注册账号 / 绑定 WARP+ Key"
         echo "  7. 自动巡检 & 掉解锁自动换 IP（无人值守定时守护）"
